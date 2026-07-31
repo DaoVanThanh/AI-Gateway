@@ -1,0 +1,164 @@
+# LiteLLM Proxy config — translated from the legacy gateway (legacy/src/config/gateway.yaml)
+#
+# Alias semantics preserved from the legacy gateway:
+#   - each alias group holds ONLY its primary deployment (strict chain order)
+#   - remaining chain steps live in <alias>-fb1/-fb2 groups wired via router_settings.fallbacks
+# RPM/concurrency: legacy per-provider budgets split across that provider's deployments
+#   openrouter 15 rpm / 4 conc  -> supervisor 7/1 + worker-fb1 2/1 + router-fb1 3/1 + summarizer 3/1
+#   nvidia     40 rpm / 8 conc  -> supervisor-fb1 10/2 + worker 15/3 + router 10/2 + summarizer-fb1 5/1
+#   vertex: DISABLED (no Google account yet) — re-enable the commented blocks when available
+# Phases (see README.md): sections marked "Phase 5"/"Phase 6" stay commented until enabled.
+
+model_list:
+  # ---------------- supervisor: openrouter -> nvidia ----------------
+  - model_name: supervisor
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+      api_key: os.environ/OPENROUTER_API_KEY
+      temperature: 0.2
+      rpm: 7
+      max_parallel_requests: 1
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: supervisor-fb1
+    litellm_params:
+      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      temperature: 0.2
+      rpm: 10
+      max_parallel_requests: 2
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # vertex disabled — re-enable when Google/Vertex is set up:
+  # - model_name: supervisor-fb2
+  #   litellm_params:
+  #     model: vertex_ai/gemini-3-flash-preview
+  #     vertex_project: os.environ/VERTEX_PROJECT_ID
+  #     vertex_location: os.environ/VERTEX_LOCATION
+  #     vertex_credentials: /app/secrets/vertex-sa.json
+  #     temperature: 0.2
+  #     rpm: 15
+  #     max_parallel_requests: 2
+  #     input_cost_per_token: 0.0000001
+  #     output_cost_per_token: 0.0000004
+
+  # ---------------- worker: nvidia -> openrouter ----------------
+  - model_name: worker
+    litellm_params:
+      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      temperature: 0.3
+      rpm: 15
+      max_parallel_requests: 3
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: worker-fb1
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+      api_key: os.environ/OPENROUTER_API_KEY
+      temperature: 0.3
+      rpm: 2
+      max_parallel_requests: 1
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # ---------------- router: nvidia -> openrouter (temp 0, max_tokens 512, cached) ----------------
+  - model_name: router
+    litellm_params:
+      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      temperature: 0.0
+      max_tokens: 512
+      rpm: 10
+      max_parallel_requests: 2
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: router-fb1
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+      api_key: os.environ/OPENROUTER_API_KEY
+      temperature: 0.0
+      max_tokens: 512
+      rpm: 3
+      max_parallel_requests: 1
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # ---------------- summarizer: openrouter -> nvidia (temp 0) ----------------
+  - model_name: summarizer
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+      api_key: os.environ/OPENROUTER_API_KEY
+      temperature: 0.0
+      rpm: 3
+      max_parallel_requests: 1
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: summarizer-fb1
+    litellm_params:
+      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      temperature: 0.0
+      rpm: 5
+      max_parallel_requests: 1
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+router_settings:
+  routing_strategy: simple-shuffle
+  # legacy retry.max_attempts_per_provider: 2 == 1 retry on same deployment, then hop
+  num_retries: 1
+  retry_after: 1
+  # legacy breaker.failure_threshold / cooldown_seconds
+  allowed_fails: 4
+  cooldown_time: 60
+  fallbacks:
+    - {"supervisor": ["supervisor-fb1"]}   # add supervisor-fb2 back when vertex enabled
+    - {"worker": ["worker-fb1"]}
+    - {"router": ["router-fb1"]}
+    - {"summarizer": ["summarizer-fb1"]}
+
+litellm_settings:
+  drop_params: true          # replaces legacy supports_stream_options handling (nvidia)
+  request_timeout: 120       # legacy gateway.request_timeout_seconds
+  cache: true
+  cache_params:
+    type: redis
+    url: os.environ/REDIS_URL   # explicit — without this the cache client may default to localhost INSIDE the container
+    namespace: "litellm.response_cache"
+    ttl: 3600                # legacy cache.default_ttl_seconds / router alias ttl
+    supported_call_types: ["acompletion", "completion"]
+  # gateway_hooks.GatewayPolicyHook: cache only allow-listed aliases at temperature 0
+  callbacks: [gateway_hooks.proxy_handler_instance]
+  # LangSmith observability (LANGSMITH_API_KEY + LANGSMITH_PROJECT from env)
+  success_callback: ["langsmith"]
+  failure_callback: ["langsmith"]
+  langsmith_batch_size: 10   # default 512 delays traces on low traffic
+  # --- Phase 6: prompt injection heuristics (append to callbacks list above) ---
+  # callbacks: [gateway_hooks.proxy_handler_instance, detect_prompt_injection]
+  # prompt_injection_params:
+  #   heuristics_check: true
+  #   similarity_check: true
+
+# --- Phase 6: Presidio PII guardrail (uncomment; needs presidio containers, see compose "guardrails" profile) ---
+# guardrails:
+#   - guardrail_name: presidio-pii
+#     litellm_params:
+#       guardrail: presidio
+#       mode: pre_call
+#       default_on: false        # opt-in first; flip true after bake-in
+#       output_parse_pii: true
+#       pii_entities_config:
+#         EMAIL_ADDRESS: MASK
+#         PHONE_NUMBER: MASK
+#         CREDIT_CARD: BLOCK
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  # models stay in this file (gitops); DB used for keys/teams/spend only
+  store_model_in_db: false

@@ -1,0 +1,10 @@
+# secrets — never commit
+.env
+.team-key.txt
+secrets/
+
+# python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/

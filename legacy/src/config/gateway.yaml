@@ -1,0 +1,91 @@
+gateway:
+  request_timeout_seconds: 120
+  connect_timeout_seconds: 10
+
+retry:
+  max_attempts_per_provider: 2
+  backoff_base_seconds: 0.5
+  backoff_max_seconds: 8.0
+  respect_retry_after: true
+  retry_after_cap_seconds: 15
+  retry_on_status: [429, 500, 502, 503, 504]
+
+breaker:
+  failure_threshold: 4
+  cooldown_seconds: 60
+
+cache:
+  default_ttl_seconds: 3600
+  only_when_temperature_zero: true
+
+providers:
+  openrouter:
+    type: openai_compat
+    base_url: https://openrouter.ai/api/v1
+    api_key_env: OPENROUTER_API_KEY
+    rpm: 15
+    max_concurrency: 4
+    supports_stream_options: true
+    models:
+      "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free":
+        input_per_1m: 0.0
+        output_per_1m: 0.0
+  nvidia:
+    type: openai_compat
+    base_url: https://integrate.api.nvidia.com/v1
+    api_key_env: NVIDIA_API_KEY
+    rpm: 40
+    max_concurrency: 8
+    supports_stream_options: false
+    models:
+      "z-ai/glm-5.2":
+        input_per_1m: 0.0
+        output_per_1m: 0.0
+  google_vertex:
+    type: vertex_openai
+    project_env: VERTEX_PROJECT_ID
+    location_env: VERTEX_LOCATION
+    rpm: 30
+    max_concurrency: 4
+    supports_stream_options: true
+    models:
+      "google/gemini-3-flash-preview":
+        input_per_1m: 0.10
+        output_per_1m: 0.40
+
+aliases:
+  supervisor:
+    chain:
+      - { provider: openrouter, model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" }
+      - { provider: nvidia, model: "z-ai/glm-5.2" }
+      - { provider: google_vertex, model: "google/gemini-3-flash-preview" }
+    params:
+      temperature: 0.2
+    cache:
+      enabled: false
+  worker:
+    chain:
+      - { provider: nvidia, model: "z-ai/glm-5.2" }
+      - { provider: google_vertex, model: "google/gemini-3-flash-preview" }
+    params:
+      temperature: 0.3
+    cache:
+      enabled: false
+  router:
+    chain:
+      - { provider: nvidia, model: "z-ai/glm-5.2" }
+      - { provider: openrouter, model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" }
+    params:
+      temperature: 0.0
+      max_tokens: 512
+    cache:
+      enabled: true
+      ttl_seconds: 3600
+  summarizer:
+    chain:
+      - { provider: openrouter, model: "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" }
+      - { provider: nvidia, model: "z-ai/glm-5.2" }
+    params:
+      temperature: 0.0
+    cache:
+      enabled: false
