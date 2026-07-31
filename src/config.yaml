@@ -1,129 +1,242 @@
 # LiteLLM Proxy config — translated from the legacy gateway (legacy/src/config/gateway.yaml)
 #
-# Alias semantics preserved from the legacy gateway:
-#   - each alias group holds ONLY its primary deployment (strict chain order)
-#   - remaining chain steps live in <alias>-fb1/-fb2 groups wired via router_settings.fallbacks
-# RPM/concurrency: legacy per-provider budgets split across that provider's deployments
-#   openrouter 15 rpm / 4 conc  -> supervisor 7/1 + worker-fb1 2/1 + router-fb1 3/1 + summarizer 3/1
-#   nvidia     40 rpm / 8 conc  -> supervisor-fb1 10/2 + worker 15/3 + router 10/2 + summarizer-fb1 5/1
-#   vertex: DISABLED (no Google account yet) — re-enable the commented blocks when available
+# Alias topology (changed from the legacy strict-chain layout):
+#   - every alias group holds ALL providers that can serve it, as separate
+#     deployments of the same model_name -> the router load balances between them
+#     and retries across providers inside the group
+#   - `weight` encodes preference (3 = preferred, 1 = spillover)
+#   - the old <alias>-fb1 groups are gone; cross-group fallback is now only
+#     default_fallbacks / context_window_fallbacks / content_policy_fallbacks.
+#     Consequence: a team's `models` allowlist no longer needs -fb* entries.
+# RPM/concurrency: per-provider budgets are UNCHANGED, only regrouped
+#   openrouter 15 rpm / 4 conc  -> supervisor 7/1 + worker 2/1 + router 3/1 + summarizer 3/1
+#   nvidia     40 rpm / 8 conc  -> supervisor 10/2 + worker 15/3 + router 10/2 + summarizer 5/1
+#                                 (+2 rpm for fallback-probe-fb1, see its comment)
+#   vertex: DISABLED (no Google account yet) — add as a third deployment per group
 # Phases (see README.md): sections marked "Phase 5"/"Phase 6" stay commented until enabled.
 
 model_list:
-  # ---------------- supervisor: openrouter -> nvidia ----------------
+  # ---------------- supervisor: openrouter (preferred) + nvidia ----------------
+  # Two deployments under ONE model_name is what produces load balancing. The old
+  # layout put the second provider in a separate supervisor-fb1 group, so every
+  # group held exactly one deployment and no routing_strategy could balance
+  # anything. `weight` biases traffic; num_retries then retries on the OTHER
+  # deployment, which is the cross-provider failover the -fb1 group used to give.
+  # Per-provider rpm budget is unchanged (openrouter 15, nvidia 40).
   - model_name: supervisor
     litellm_params:
       model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
       api_key: os.environ/OPENROUTER_API_KEY
       temperature: 0.2
+      weight: 3                # preferred provider for this alias
       rpm: 7
       max_parallel_requests: 1
+      timeout: 45              # legacy connect/request budget; request_timeout 120 is too coarse
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  - model_name: supervisor-fb1
+  - model_name: supervisor
     litellm_params:
       model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.2
+      weight: 1
       rpm: 10
       max_parallel_requests: 2
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  # vertex disabled — re-enable when Google/Vertex is set up:
-  # - model_name: supervisor-fb2
+  # vertex disabled — when Google/Vertex is set up, add it as a THIRD deployment
+  # of this same group (not a -fb2 group):
+  # - model_name: supervisor
   #   litellm_params:
   #     model: vertex_ai/gemini-3-flash-preview
   #     vertex_project: os.environ/VERTEX_PROJECT_ID
   #     vertex_location: os.environ/VERTEX_LOCATION
   #     vertex_credentials: /app/secrets/vertex-sa.json
   #     temperature: 0.2
+  #     weight: 1
   #     rpm: 15
   #     max_parallel_requests: 2
+  #     timeout: 45
+  #     stream_timeout: 30
   #     input_cost_per_token: 0.0000001
   #     output_cost_per_token: 0.0000004
 
-  # ---------------- worker: nvidia -> openrouter ----------------
+  # ---------------- worker: nvidia (preferred) + openrouter ----------------
   - model_name: worker
     litellm_params:
       model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.3
+      weight: 3
       rpm: 15
       max_parallel_requests: 3
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  - model_name: worker-fb1
+  - model_name: worker
     litellm_params:
       model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
       api_key: os.environ/OPENROUTER_API_KEY
       temperature: 0.3
+      weight: 1
       rpm: 2
       max_parallel_requests: 1
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  # ---------------- router: nvidia -> openrouter (temp 0, max_tokens 512, cached) ----------------
+  # ---------------- router: nvidia (preferred) + openrouter (temp 0, max_tokens 512, cached) ----------------
   - model_name: router
     litellm_params:
       model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       max_tokens: 512
+      weight: 3
       rpm: 10
       max_parallel_requests: 2
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  - model_name: router-fb1
+  - model_name: router
     litellm_params:
       model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
       api_key: os.environ/OPENROUTER_API_KEY
       temperature: 0.0
       max_tokens: 512
+      weight: 1
       rpm: 3
       max_parallel_requests: 1
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  # ---------------- summarizer: openrouter -> nvidia (temp 0) ----------------
+  # ---------------- summarizer: openrouter (preferred) + nvidia (temp 0) ----------------
   - model_name: summarizer
     litellm_params:
       model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
       api_key: os.environ/OPENROUTER_API_KEY
       temperature: 0.0
+      weight: 3
       rpm: 3
       max_parallel_requests: 1
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  - model_name: summarizer-fb1
+  - model_name: summarizer
     litellm_params:
       model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
+      weight: 1
       rpm: 5
       max_parallel_requests: 1
+      timeout: 45
+      stream_timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
+  # ---------------- fallback-probe: proves fallback works, on any version ----------------
+  # smoke.sh used to force a fallback with `mock_testing_fallbacks`. LiteLLM strips
+  # that flag from proxy requests as of v1.85.0, so the test would keep passing
+  # while testing nothing. This group's primary points at the discard port (9):
+  # the connection is refused instantly, so the failure is guaranteed, costs no
+  # provider quota, and sends no traffic outside the host.
+  #
+  # EXPECTED: /health reports this deployment unhealthy. That is the point.
+  # Phase 3: exclude fallback-probe* from the "deployment unhealthy" alert rule.
+  # Not in any team's `models` allowlist -> only the master key can call it.
+  - model_name: fallback-probe
+    litellm_params:
+      model: openai/probe-never-answers
+      api_base: http://127.0.0.1:9/v1
+      api_key: "probe-not-a-real-key"
+      timeout: 2
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: fallback-probe-fb1
+    litellm_params:
+      model: nvidia_nim/qwen/qwen3.5-122b-a10b
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      temperature: 0.0
+      max_tokens: 16
+      rpm: 2                   # over-subscribes the nvidia 40 rpm budget by 2 on
+      max_parallel_requests: 1 # purpose: smoke runs rarely, a wrong test costs more
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+# PRICING RULE — do not skip this when adding a deployment.
+# Spend tracking multiplies tokens by input_cost_per_token / output_cost_per_token.
+# Leaving them 0.0 on a PAID model makes spend $0, which means every max_budget on
+# a key or team silently never triggers. Genuinely free models keep 0.0.
+# Use the per-TOKEN keys only: *_per_million_tokens is forwarded to the provider on
+# v1.77.7 and produces confusing 400s. The commented vertex block above is a
+# correctly-priced example. src/smoke.sh asserts this rule (needs jq).
+
 router_settings:
-  routing_strategy: simple-shuffle
-  # legacy retry.max_attempts_per_provider: 2 == 1 retry on same deployment, then hop
-  num_retries: 1
+  # Distribute by remaining rpm/tpm headroom -- "how busy is this deployment".
+  # LiteLLM's own prod guidance prefers simple-shuffle for multi-instance because
+  # usage-based costs one extra Redis round-trip per request. Free tiers here are
+  # capped by rpm, so respecting quota is worth that round-trip. Re-measure after
+  # Phase 3 has p99 numbers, then pick deliberately:
+  #   simple-shuffle          -> weighted random, cheapest, ignores quota
+  #   latency-based-routing   -> lowest p50; needs routing_strategy_args below
+  #   cost-based-routing      -> cheapest first; MEANINGLESS while pricing is 0.0
+  #   least-busy              -> fewest in-flight requests
+  routing_strategy: usage-based-routing-v2
+  routing_strategy_args: {ttl: 60}
+  # Router state (rpm/tpm counters, cooldowns) shared across processes. Mandatory
+  # before running a second replica, or each replica counts rpm on its own and
+  # they jointly blow through the provider quota.
+  redis_url: os.environ/REDIS_URL
+  # Filters out deployments that are rate-limited or whose context window is too
+  # small. Context filtering needs model_info.max_input_tokens per deployment.
+  # TODO: fill those in from the real context windows, then context_window_fallbacks
+  # can trigger before the call instead of after the provider errors. Get them via:
+  #   curl -s $BASE/model/info -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq '.data[].model_info'
+  enable_pre_call_checks: true
+  # 2 retries now land on the OTHER deployment in the group (cross-provider),
+  # which is what the removed -fb1 groups used to do.
+  num_retries: 2
   retry_after: 1
-  # legacy breaker.failure_threshold / cooldown_seconds
+  # legacy breaker.failure_threshold / cooldown_seconds. Safe now: cooling one
+  # deployment down leaves the group's other deployment serving, whereas before
+  # it took the whole single-deployment group offline for 60s.
   allowed_fails: 4
   cooldown_time: 60
   fallbacks:
-    - {"supervisor": ["supervisor-fb1"]}   # add supervisor-fb2 back when vertex enabled
-    - {"worker": ["worker-fb1"]}
-    - {"router": ["router-fb1"]}
-    - {"summarizer": ["summarizer-fb1"]}
+    - {"fallback-probe": ["fallback-probe-fb1"]}   # smoke.sh fallback assertion
+  # Prompt too long for the chosen deployment -> retry on a group that allows more
+  # output room, instead of returning the provider's context error to the client.
+  context_window_fallbacks:
+    - {"router": ["worker"]}
+    - {"summarizer": ["worker"]}
+  # Provider refused on content policy -> a different provider may accept it.
+  content_policy_fallbacks:
+    - {"supervisor": ["worker"]}
+    - {"router": ["worker"]}
+    - {"summarizer": ["worker"]}
+  # Last resort for any group with no explicit chain: every deployment of the
+  # group is failing or cooling down.
+  default_fallbacks: ["worker"]
 
 litellm_settings:
+  set_verbose: False         # required off in production
+  json_logs: true            # structured stdout so Loki/Promtail can parse it (Phase 8)
   drop_params: true          # replaces legacy supports_stream_options handling (nvidia)
   request_timeout: 120       # legacy gateway.request_timeout_seconds
   cache: true
@@ -162,3 +275,11 @@ general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
   # models stay in this file (gitops); DB used for keys/teams/spend only
   store_model_in_db: false
+  # --- production hardening (docs.litellm.ai/docs/proxy/prod) ---
+  proxy_batch_write_at: 60           # batch spend-log writes instead of one per request
+  database_connection_pool_limit: 10 # PER WORKER — multiply by replica count vs max_connections
+  disable_error_logs: True           # keep provider exceptions out of the DB
+  # Actively probe every deployment so a hung provider surfaces before users hit it.
+  # fallback-probe WILL report unhealthy by design (see model_list comment).
+  background_health_checks: true
+  health_check_interval: 300

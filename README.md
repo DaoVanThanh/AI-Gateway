@@ -68,7 +68,7 @@ curl -s http://localhost:4000/key/generate -H "Authorization: Bearer $LITELLM_MA
        "max_budget":25,"budget_duration":"30d","duration":"90d"}'
 ```
 
-**Bắt buộc test**: key bị giới hạn `models` gọi alias + `"mock_testing_fallbacks": true` — nếu fallback bị chặn, thêm các group `-fb*` vào `models` của team/key.
+**Bắt buộc test**: gọi alias bằng key bị giới hạn `models`, rồi ép fallback (`bash src/smoke.sh` có assert riêng). Từ Phase 2 mỗi alias group đã chứa **cả 2 provider** làm 2 deployment, nên `models` chỉ cần 4 alias — **không còn** group `-fb*` nào phải liệt kê. Nếu thêm chain cross-group mới (`context_window_fallbacks` / `content_policy_fallbacks` / `default_fallbacks`), target của nó cũng phải nằm trong `models`, nếu không fallback bị auth chặn.
 Admin UI: `http://localhost:4000/ui`. Chỉ internal network — không expose :4000 public khi chưa có TLS.
 
 ## Client (LangChain/LangGraph)

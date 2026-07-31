@@ -10,6 +10,14 @@
 # (host.docker.internal reaches services on the Docker Desktop host).
 # If they live in another compose network, uncomment the `networks:` blocks below.
 
+# Shared log rotation — without a limit Docker json-file logs grow unbounded
+# and fill the disk. Applied to every service via `logging: *default-logging`.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "5"
+
 services:
   litellm:
     # Pinned on purpose — never use :latest. Upgrade cadence: bump in staging,
@@ -18,14 +26,25 @@ services:
     image: docker.litellm.ai/berriai/litellm-database:main-v1.77.7-stable
     container_name: llm-gateway
     ports:
-      - "4000:4000"
+      # Loopback only — no TLS on this port. Reaching the gateway from another
+      # machine goes through the TLS reverse proxy (see PRODUCTION-ARCHITECTURE.md).
+      # Never revert to "4000:4000" (binds 0.0.0.0) without TLS in front.
+      - "127.0.0.1:4000:4000"
     volumes:
       - ./src/config.yaml:/app/config.yaml:ro
       - ./src/gateway_hooks.py:/app/gateway_hooks.py:ro
       # vertex disabled — uncomment when Google/Vertex is set up:
       # - ./secrets/vertex-sa.json:/app/secrets/vertex-sa.json:ro
-    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    # One worker per container — scale out with replicas, not workers in here.
+    # TODO: add "--max_requests_before_restart", "10000" to cap memory growth.
+    #       Verify the flag exists on this pinned version first:
+    #         docker compose run --rm --entrypoint litellm litellm --help | grep max_requests
+    #       An unknown flag makes the container refuse to start.
+    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
     environment:
+      # PRODUCTION stops litellm from calling load_dotenv(); ERROR trims log noise.
+      LITELLM_MODE: ${LITELLM_MODE:-PRODUCTION}
+      LITELLM_LOG: ${LITELLM_LOG:-ERROR}
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
       # keys/teams/spend (Prisma auto-migrates the "litellm" database on boot)
@@ -50,12 +69,16 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:4000/health/liveliness"]
+      # Python, not curl: the image is python-based so this always exists, whereas a
+      # curl-based check reports "unhealthy" forever and silently if curl is absent.
+      # urlopen raises on any non-2xx, which is the non-zero exit docker wants.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=4)"]
       interval: 15s
       timeout: 5s
       retries: 5
       start_period: 30s
     restart: unless-stopped
+    logging: *default-logging
     # networks: [infra]
 
   # ---- PII guardrail backends (start with --profile guardrails) ----
@@ -64,6 +87,7 @@ services:
     container_name: presidio-analyzer
     profiles: ["guardrails"]
     restart: unless-stopped
+    logging: *default-logging
     # networks: [infra]
 
   presidio-anonymizer:
@@ -71,6 +95,7 @@ services:
     container_name: presidio-anonymizer
     profiles: ["guardrails"]
     restart: unless-stopped
+    logging: *default-logging
     # networks: [infra]
 
 # If existing postgres/redis live in another compose project's network:

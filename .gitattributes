@@ -1,0 +1,12 @@
+# Shell scripts and files mounted into Linux containers MUST keep LF.
+# Without this, git on Windows checks them out with CRLF and bash fails
+# with "\r: command not found" / the container refuses to parse them.
+*.sh            text eol=lf
+*.yaml          text eol=lf
+*.yml           text eol=lf
+*.sql           text eol=lf
+Dockerfile      text eol=lf
+.env.example    text eol=lf
+
+# Everything else: normalize in the repo, let git pick the working-copy ending.
+*               text=auto

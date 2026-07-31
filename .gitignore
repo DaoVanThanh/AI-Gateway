@@ -2,6 +2,17 @@
 .env
 .team-key.txt
 secrets/
+*.local.yaml
+*.local.yml
+
+# runtime state of containers (recreatable; never in git)
+qdrant_data/
+prometheus_data/
+grafana_data/
+loki_data/
+tempo_data/
+caddy_data/
+caddy_config/
 
 # python / tooling
 .venv/
