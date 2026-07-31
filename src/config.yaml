@@ -149,6 +149,45 @@ model_list:
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
+  # ---------------- embeddings ----------------
+  # Needed by app-side RAG (the app owns its vector store; the gateway just serves
+  # the embedding call, so RAG traffic gets the same budget and spend tracking as
+  # chat) and by semantic caching if that is ever switched on.
+  # VERIFY the model id and its dimension count against the NIM catalogue before
+  # relying on it; a semantic cache needs vector_size to match exactly:
+  #   curl -s localhost:4000/v1/embeddings -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  #     -H 'Content-Type: application/json' -d '{"model":"embedding","input":"probe"}' \
+  #     | python -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
+  - model_name: embedding
+    litellm_params:
+      model: nvidia_nim/nvidia/nv-embedqa-e5-v5
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+      rpm: 20
+      max_parallel_requests: 4
+      timeout: 30
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  # ---------------- wildcard passthrough ----------------
+  # This is what makes "one OpenAI-shaped API for 100+ providers" true here:
+  # openrouter is itself an aggregator, so a single key reaches hundreds of models
+  # without declaring each one.
+  #
+  # Wildcards have NO load balancing, NO fallback and NO pricing. They are for
+  # experiments and one-offs; production traffic belongs behind a named alias.
+  # src/bootstrap_teams.py excludes any group containing "*" from the "*" alias
+  # expansion, so a team cannot be granted these by accident -- list them by hand
+  # in teams.yaml if a team genuinely needs one.
+  - model_name: "openrouter/*"
+    litellm_params:
+      model: "openrouter/*"
+      api_key: os.environ/OPENROUTER_API_KEY
+
+  - model_name: "nvidia_nim/*"
+    litellm_params:
+      model: "nvidia_nim/*"
+      api_key: os.environ/NVIDIA_NIM_API_KEY
+
   # ---------------- fallback-probe: proves fallback works, on any version ----------------
   # smoke.sh used to force a fallback with `mock_testing_fallbacks`. LiteLLM strips
   # that flag from proxy requests as of v1.85.0, so the test would keep passing
@@ -245,31 +284,72 @@ litellm_settings:
     url: os.environ/REDIS_URL   # explicit — without this the cache client may default to localhost INSIDE the container
     namespace: "litellm.response_cache"
     ttl: 3600                # legacy cache.default_ttl_seconds / router alias ttl
-    supported_call_types: ["acompletion", "completion"]
+    # aembedding/embedding included: embeddings are deterministic, so caching them
+    # is a large saving when the app re-indexes a RAG corpus over the same chunks.
+    supported_call_types: ["acompletion", "completion", "aembedding", "embedding"]
   # gateway_hooks.GatewayPolicyHook: cache only allow-listed aliases at temperature 0
-  callbacks: [gateway_hooks.proxy_handler_instance]
+  # "prometheus" exposes /metrics. It IS available in the open-source build --
+  # README used to claim otherwise. Scraped by ops/prometheus/prometheus.yml.
+  callbacks: [gateway_hooks.proxy_handler_instance, "prometheus"]
   # LangSmith observability (LANGSMITH_API_KEY + LANGSMITH_PROJECT from env)
   success_callback: ["langsmith"]
   failure_callback: ["langsmith"]
   langsmith_batch_size: 10   # default 512 delays traces on low traffic
-  # --- Phase 6: prompt injection heuristics (append to callbacks list above) ---
-  # callbacks: [gateway_hooks.proxy_handler_instance, detect_prompt_injection]
+  # --- prompt injection heuristics: NOT enabled, deliberately ---
+  # docs.litellm.ai/docs/proxy/prompt_injection returns 404, so there is no
+  # current evidence this is available (or still named this) in the open-source
+  # build. Enabling a callback that does not exist can stop the proxy booting,
+  # and one that silently no-ops is worse: it reads as protection that is not
+  # there. Confirm against the pinned build before uncommenting:
+  #   docker compose exec litellm python -c \
+  #     "from litellm.proxy.hooks.prompt_injection_detection import _OPTIONAL_PromptInjectionDetection; print('available')"
+  # callbacks: [gateway_hooks.proxy_handler_instance, "prometheus", "detect_prompt_injection"]
   # prompt_injection_params:
   #   heuristics_check: true
   #   similarity_check: true
 
-# --- Phase 6: Presidio PII guardrail (uncomment; needs presidio containers, see compose "guardrails" profile) ---
-# guardrails:
-#   - guardrail_name: presidio-pii
-#     litellm_params:
-#       guardrail: presidio
-#       mode: pre_call
-#       default_on: false        # opt-in first; flip true after bake-in
-#       output_parse_pii: true
-#       pii_entities_config:
-#         EMAIL_ADDRESS: MASK
-#         PHONE_NUMBER: MASK
-#         CREDIT_CARD: BLOCK
+guardrails:
+  # Request side: mask PII before it reaches any provider.
+  # default_on: false = opt-in per request via {"guardrails": ["presidio-pii"]}.
+  # Each guardrail adds two HTTP hops (analyzer + anonymizer), so measure the p99
+  # delta in Grafana before flipping this to true for all traffic. Presidio also
+  # loads a spaCy model and is the slowest container to start.
+  - guardrail_name: presidio-pii
+    litellm_params:
+      guardrail: presidio
+      mode: pre_call
+      default_on: false
+      # Restores the original values in the response, so the caller sees real
+      # text while the provider only ever saw the masked version.
+      output_parse_pii: true
+      pii_entities_config:
+        EMAIL_ADDRESS: MASK
+        PHONE_NUMBER: MASK
+        PERSON: MASK
+        # BLOCK, not MASK: a card number or IBAN in a prompt is a mistake worth
+        # rejecting outright rather than quietly cleaning up.
+        CREDIT_CARD: BLOCK
+        IBAN_CODE: BLOCK
+        # Vietnamese entities from src/presidio/vn_recognizers.yaml. Listing them
+        # here is required — detection alone does nothing.
+        VN_CCCD: MASK
+        VN_PHONE: MASK
+        VN_MST: MASK
+
+  # Response side: a model can echo PII back, or produce it from context the
+  # request never contained.
+  - guardrail_name: presidio-pii-output
+    litellm_params:
+      guardrail: presidio
+      mode: post_call
+      default_on: false
+      pii_entities_config:
+        EMAIL_ADDRESS: MASK
+        PHONE_NUMBER: MASK
+        CREDIT_CARD: MASK
+        VN_CCCD: MASK
+        VN_PHONE: MASK
+        VN_MST: MASK
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
@@ -283,3 +363,18 @@ general_settings:
   # fallback-probe WILL report unhealthy by design (see model_list comment).
   background_health_checks: true
   health_check_interval: 300
+  # LiteLLM's own alerting, complementary to the Prometheus rules: this covers
+  # gateway semantics (budget exceeded, request hanging, provider exception),
+  # Prometheus covers infrastructure (container down, exporter down).
+  # Needs SLACK_WEBHOOK_URL in the environment; with it unset LiteLLM just skips
+  # sending, so leaving this on is safe before the webhook exists.
+  alerting: ["slack"]
+  alerting_threshold: 300      # seconds before a request counts as hanging
+  alert_types:
+    - llm_exceptions
+    - llm_too_slow
+    - llm_requests_hanging
+    - budget_alerts
+    - spend_reports
+    - db_exceptions
+    - daily_reports

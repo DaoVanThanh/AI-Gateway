@@ -60,6 +60,8 @@ services:
       # Observability
       LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
       LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-llm-gateway-prod}
+      # general_settings.alerting -- unset means LiteLLM skips sending, not an error
+      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       # Admin UI login (internal network only — never expose 4000 publicly without TLS)
       UI_USERNAME: ${UI_USERNAME:-}
       UI_PASSWORD: ${UI_PASSWORD:-}
@@ -68,6 +70,13 @@ services:
       PRESIDIO_ANONYMIZER_API_BASE: ${PRESIDIO_ANONYMIZER_API_BASE:-http://presidio-anonymizer:3000}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # Start order only, NOT condition: service_healthy. presidio-analyzer takes
+    # ~90s to load its spaCy model, and the guardrails are opt-in per request --
+    # blocking the gateway on a guardrail backend it may never call would trade a
+    # real outage for a hypothetical one.
+    depends_on:
+      - presidio-analyzer
+      - presidio-anonymizer
     healthcheck:
       # Python, not curl: the image is python-based so this always exists, whereas a
       # curl-based check reports "unhealthy" forever and silently if curl is absent.
@@ -81,22 +90,154 @@ services:
     logging: *default-logging
     # networks: [infra]
 
-  # ---- PII guardrail backends (start with --profile guardrails) ----
+  # ---- Observability: metrics, alerting, dashboards ----
+  # Image tags are deliberately conservative pins that are known to exist rather
+  # than "newest". Bump them one at a time and confirm the container starts.
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    container_name: llm-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=30d
+      - --web.enable-lifecycle
+    volumes:
+      - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/rules:/etc/prometheus/rules:ro
+      # Bearer token for /metrics. Gitignored — create before first start:
+      #   grep '^LITELLM_MASTER_KEY=' .env | cut -d= -f2- > ops/prometheus/litellm_key
+      - ./ops/prometheus/litellm_key:/etc/prometheus/litellm_key:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    container_name: llm-alertmanager
+    volumes:
+      - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      # Slack webhook, off by default. Uncomment together with the slack blocks in
+      # alertmanager.yml, AFTER creating the file — docker creates a DIRECTORY at
+      # this path if the file is missing, and the mount then fails confusingly.
+      # - ./ops/alertmanager/slack_url:/etc/alertmanager/slack_url:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: llm-grafana
+    volumes:
+      - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GF_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_ADMIN_PASSWORD:?set GF_ADMIN_PASSWORD in .env}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      # Consumed by ops/grafana/provisioning/datasources/datasources.yml
+      GF_LEDGER_HOST: ${DB_HOST:-host.docker.internal}
+      GF_LEDGER_PORT: ${DB_PORT:-5432}
+      GF_LEDGER_DB: ${DB_DATABASE:-llm_gateway}
+      GF_LEDGER_USER: ${GF_LEDGER_USER:-${DB_USER}}
+      GF_LEDGER_PASSWORD: ${GF_LEDGER_PASSWORD:-${DB_PASSWORD}}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  # Spend ledger growth and connection-pool pressure. DB and Redis are external,
+  # so the exporters reach them the same way the gateway does.
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    container_name: llm-postgres-exporter
+    environment:
+      # Split form on purpose. Reusing DATABASE_URL does not work here: it carries
+      # ?schema=litellm (a Prisma-only parameter that lib/pq rejects) and the
+      # password contains '@', which needs URL-encoding inside a DSN. These three
+      # variables take raw values.
+      DATA_SOURCE_URI: ${DB_HOST:-host.docker.internal}:${DB_PORT:-5432}/${DB_DATABASE:-llm_gateway}?sslmode=disable
+      DATA_SOURCE_USER: ${DB_USER}
+      DATA_SOURCE_PASS: ${DB_PASSWORD}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    container_name: llm-redis-exporter
+    environment:
+      # Built from parts, not REDIS_URL: that value ends in /2 (the database
+      # index) which redis_exporter does not accept as part of the address.
+      REDIS_ADDR: redis://${REDIS_HOST:-host.docker.internal}:${REDIS_PORT:-6379}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  # ---- PII guardrail backends ----
+  # No longer behind a profile: a guardrail that has to be remembered at start-up
+  # is a guardrail that is off. The guardrails themselves stay default_on: false
+  # in src/config.yaml until their latency has been measured (see README).
+  # Tags verified against https://mcr.microsoft.com/v2/presidio-analyzer/tags/list
   presidio-analyzer:
-    image: mcr.microsoft.com/presidio-analyzer:latest
+    image: mcr.microsoft.com/presidio-analyzer:2.2.362
     container_name: presidio-analyzer
-    profiles: ["guardrails"]
+    volumes:
+      - ./src/presidio/vn_recognizers.yaml:/etc/presidio/vn_recognizers.yaml:ro
+    environment:
+      # Vietnamese CCCD / phone / MST recognizers. If this variable is wrong,
+      # Presidio quietly falls back to built-ins only — src/smoke.sh sends a fake
+      # CCCD so that failure is visible instead of silent.
+      RECOGNIZER_REGISTRY_CONF_FILE: /etc/presidio/vn_recognizers.yaml
+    ports:
+      # Exposed on loopback only so the analyzer can be queried directly while
+      # tuning recognizers (see the header of vn_recognizers.yaml).
+      - "127.0.0.1:5002:3000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/health', timeout=4)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      # Loads a spaCy model on boot; this is the slowest container in the stack.
+      start_period: 90s
     restart: unless-stopped
     logging: *default-logging
     # networks: [infra]
 
   presidio-anonymizer:
-    image: mcr.microsoft.com/presidio-anonymizer:latest
+    image: mcr.microsoft.com/presidio-anonymizer:2.2.362
     container_name: presidio-anonymizer
-    profiles: ["guardrails"]
+    ports:
+      - "127.0.0.1:5001:3000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:3000/health', timeout=4)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
     logging: *default-logging
     # networks: [infra]
+
+volumes:
+  prometheus_data:
+  alertmanager_data:
+  grafana_data:
 
 # If existing postgres/redis live in another compose project's network:
 # networks:

@@ -6,13 +6,13 @@ Gateway LLM nội bộ trên nền **LiteLLM Proxy** (self-host, Docker, port 40
 
 | # | Tính năng | Cách đáp ứng |
 |---|---|---|
-| 1 | Unified API | `/v1/chat/completions` OpenAI-compat; alias: `supervisor`, `worker`, `router`, `summarizer` |
-| 2 | Automatic Fallbacks | `router_settings.fallbacks` + retry + cooldown ([src/config.yaml](src/config.yaml)) |
-| 3 | Smart Routing | `simple-shuffle`; nâng cấp `latency-based-routing`/`usage-based-routing-v2` khi cần |
-| 4 | Load Balancing | Nhiều deployment cùng `model_name` (thêm API key thứ 2 = thêm 1 entry config) |
-| 5 | Caching | Redis exact-match + [src/gateway_hooks.py](src/gateway_hooks.py) (chỉ cache `router`, temp=0) |
-| 6 | Observability | LangSmith callback + spend logs Postgres + admin UI `/ui`. Prometheus = enterprise, không dùng |
-| 7 | Guardrails | Presidio PII (MASK/BLOCK) + `detect_prompt_injection` — profile `guardrails` |
+| 1 | Unified API | `/v1/chat/completions`, `/v1/messages` (Anthropic), `/v1/embeddings`, `/v1/responses`, `/v1/rerank`. Alias: `supervisor`, `worker`, `router`, `summarizer`, `embedding` + wildcard `openrouter/*`, `nvidia_nim/*` |
+| 2 | Automatic Fallbacks | Retry sang deployment khác cùng group, + `context_window_fallbacks` / `content_policy_fallbacks` / `default_fallbacks` ([src/config.yaml](src/config.yaml)) |
+| 3 | Smart Routing | `usage-based-routing-v2` (theo rpm headroom) + `enable_pre_call_checks`; `latency-based`/`cost-based`/`least-busy` để comment sẵn, đổi 1 dòng |
+| 4 | Load Balancing | **2 deployment mỗi alias group** (openrouter + nvidia), `weight` 3:1. `smoke.sh` assert ≥2 `x-litellm-model-id` |
+| 5 | Caching | Redis exact-match + [src/gateway_hooks.py](src/gateway_hooks.py) (cache `router` temp=0 và `embedding`) |
+| 6 | Observability | LangSmith callback + spend logs Postgres + admin UI `/ui` + **Prometheus `/metrics` → Grafana + Alertmanager** (callback `prometheus` có trong bản OSS — claim "enterprise" ở đây trước đó là sai) |
+| 7 | Guardrails | Presidio PII pre_call + post_call, MASK/BLOCK, kèm recognizer VN (CCCD/SĐT/MST) — chạy thường trú, opt-in per request |
 | 8 | Evals | LangSmith datasets + [src/evals/run_experiments.py](src/evals/run_experiments.py) (LLM-as-judge) |
 
 ## Cấu trúc
@@ -44,6 +44,10 @@ cp .env.example .env                          # điền secrets + provider keys
 psql "postgresql://llm_gateway_user:<password>@localhost:5432/llm_gateway" -f src/setup.sql
 
 # 3. Chạy + test
+# BẮT BUỘC trước lần up đầu: tạo file bearer token cho Prometheus.
+# Thiếu file này Docker tạo ra một THƯ MỤC ở đúng path đó và mount fail rất khó hiểu.
+grep '^LITELLM_MASTER_KEY=' .env | cut -d= -f2- | tr -d '\r\n' > ops/prometheus/litellm_key
+
 docker compose up -d
 LITELLM_MASTER_KEY=sk-... bash src/smoke.sh
 ```
@@ -56,20 +60,34 @@ LITELLM_MASTER_KEY=sk-... bash src/smoke.sh
 
 ## Teams + virtual keys (multi-team)
 
-```bash
-curl -s http://localhost:4000/team/new -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"team_alias":"<team>","max_budget":50,"budget_duration":"30d","rpm_limit":60,
-       "models":["supervisor","worker","router","summarizer"]}'
+Khai báo trong [src/teams.yaml](src/teams.yaml), apply bằng script — **không curl tay nữa**:
 
-curl -s http://localhost:4000/key/generate -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  -H 'Content-Type: application/json' \
-  -d '{"team_id":"<id>","key_alias":"<team>-prod","rpm_limit":30,"tpm_limit":200000,
-       "max_budget":25,"budget_duration":"30d","duration":"90d"}'
+```bash
+uv run --with pyyaml python src/bootstrap_teams.py --dry-run
 ```
+
+```bash
+uv run --with pyyaml python src/bootstrap_teams.py
+```
+
+Idempotent: chạy lại chỉ in `OK ... matches teams.yaml`. Script tự suy field `models` từ `/v1/models` của chính gateway nên **không drift** khỏi `config.yaml`. Key là **create-only** (LiteLLM chỉ trả plaintext 1 lần lúc tạo, sau đó chỉ giữ hash) → key_alias đã tồn tại thì báo và để yên; muốn rotate thì `POST /key/delete` rồi chạy lại. Key mới ghi vào `secrets/keys/<team>__<key_alias>.key` (gitignored), **không in ra stdout**.
 
 **Bắt buộc test**: gọi alias bằng key bị giới hạn `models`, rồi ép fallback (`bash src/smoke.sh` có assert riêng). Từ Phase 2 mỗi alias group đã chứa **cả 2 provider** làm 2 deployment, nên `models` chỉ cần 4 alias — **không còn** group `-fb*` nào phải liệt kê. Nếu thêm chain cross-group mới (`context_window_fallbacks` / `content_policy_fallbacks` / `default_fallbacks`), target của nó cũng phải nằm trong `models`, nếu không fallback bị auth chặn.
 Admin UI: `http://localhost:4000/ui`. Chỉ internal network — không expose :4000 public khi chưa có TLS.
+
+### Spend log retention
+
+`LiteLLM_SpendLogs` ghi **1 row mỗi request**, tăng vô hạn. Đặt cron (hoặc `pg_cron`):
+
+```sql
+DELETE FROM litellm."LiteLLM_SpendLogs" WHERE "startTime" < now() - interval '90 days';
+```
+
+Bản LiteLLM mới có key `general_settings.maximum_spend_logs_retention_period` làm việc này giúp — kiểm trước khi tự viết cron:
+
+```bash
+docker compose exec litellm sh -c 'litellm --help 2>&1 | grep -i retention' || echo "không có flag; dùng cron SQL ở trên"
+```
 
 ## Client (LangChain/LangGraph)
 
@@ -99,13 +117,56 @@ Khác biệt vs gateway cũ (`legacy/`):
 **Đã bật sẵn** trong [src/config.yaml](src/config.yaml) (`success_callback: ["langsmith"]`) — trace đổ về project `llm-gateway` (theo `LANGSMITH_PROJECT` trong `.env`), xem tại https://smith.langchain.com.
 Gateway log mọi call (model thật, cost, retries); app team bật `LANGSMITH_TRACING=true` vào project riêng của họ; correlate qua `metadata.session_id`.
 
-## Guardrails
+## Endpoint khác (cùng key, cùng budget, cùng spend log)
+
+Proxy expose sẵn, **không cần config gì thêm**:
 
 ```bash
-docker compose --profile guardrails up -d
+curl -s localhost:4000/v1/messages -H "Authorization: Bearer sk-<virtual-key>" -H 'Content-Type: application/json' -d '{"model":"worker","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}'
 ```
-Bỏ comment block `guardrails` + `detect_prompt_injection` trong config (đổi `callbacks:` thành list gộp). `default_on: false` → client opt-in `"guardrails": ["presidio-pii"]`; flip `true` sau khi đo latency.
-PII tiếng Việt (CCCD, SĐT VN): cần custom Presidio recognizers — chưa scope.
+
+```bash
+curl -s localhost:4000/v1/embeddings -H "Authorization: Bearer sk-<virtual-key>" -H 'Content-Type: application/json' -d '{"model":"embedding","input":"chunk tai lieu"}'
+```
+
+**Chia việc cho RAG**: gateway = *embedding provider* (lo LB, budget, spend log cho embedding call). App = *chủ vector store* (tự chunk, tự ghi/đọc collection của nó). Gateway không biết gì về knowledge base của app. Embedding được cache vì nó deterministic → re-index cùng chunk không tốn tiền lần hai.
+
+**Wildcard** `openrouter/*` / `nvidia_nim/*` — gọi model chưa khai thành group:
+
+```bash
+curl -s localhost:4000/v1/chat/completions -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H 'Content-Type: application/json' -d '{"model":"openrouter/anthropic/claude-sonnet-4.5","messages":[{"role":"user","content":"hi"}]}'
+```
+
+⚠️ Wildcard **không có** LB, không fallback, không pricing. Dùng để thử nghiệm. `bootstrap_teams.py` cố tình loại group có `*` khỏi expansion `aliases: ["*"]` — muốn team dùng thì phải liệt kê tay trong `teams.yaml`.
+
+## Guardrails
+
+Presidio **luôn chạy** (không còn profile `guardrails` — guardrail phải nhớ bật là guardrail đang tắt). 2 guardrail đã khai trong [src/config.yaml](src/config.yaml):
+
+| Guardrail | mode | Làm gì |
+|---|---|---|
+| `presidio-pii` | `pre_call` | mask EMAIL/PHONE/PERSON + VN_CCCD/VN_PHONE/VN_MST trước khi gửi provider; **BLOCK** CREDIT_CARD/IBAN_CODE |
+| `presidio-pii-output` | `post_call` | mask PII model trả ra (model có thể echo lại, hoặc sinh ra từ context) |
+
+`default_on: false` → client opt-in từng request:
+
+```bash
+curl -s localhost:4000/v1/chat/completions -H "Authorization: Bearer sk-<virtual-key>" -H 'Content-Type: application/json' -d '{"model":"worker","guardrails":["presidio-pii"],"messages":[{"role":"user","content":"email toi la a@b.com"}]}'
+```
+
+Flip `true` **sau khi** đo p99 trên Grafana — mỗi guardrail thêm 2 HTTP hop.
+
+**PII tiếng Việt**: [src/presidio/vn_recognizers.yaml](src/presidio/vn_recognizers.yaml) — CCCD 12 số, CMND 9 số, SĐT `+84`/`0`, MST. Mount qua `RECOGNIZER_REGISTRY_CONF_FILE`. Nếu biến này sai đường dẫn, Presidio **im lặng** rơi về built-in → PII Việt không được che. `smoke.sh` có assert riêng bắt đúng ca này. Kiểm tay:
+
+```bash
+curl -s -X POST localhost:5002/analyze -H 'Content-Type: application/json' -d '{"text":"CCCD cua toi la 001234567890","language":"en"}'
+```
+
+Kết quả rỗng = registry chưa load.
+
+⚠️ **Tên người Việt vẫn yếu**: container chỉ có model spaCy tiếng Anh. `PERSON: MASK` bắt được tên dạng Tây, đừng giả định tên Việt được che.
+
+⚠️ `detect_prompt_injection` **chưa bật**: trang docs của LiteLLM cho feature này trả 404 nên không có bằng chứng nó còn tồn tại/còn tên đó trong bản OSS. Bật callback không tồn tại có thể làm proxy không boot; tệ hơn là nó no-op im lặng → tưởng có bảo vệ mà không có. Command verify để trong comment `config.yaml`.
 
 ## Evals
 

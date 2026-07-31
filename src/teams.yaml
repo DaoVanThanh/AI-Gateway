@@ -1,0 +1,59 @@
+# Teams and virtual keys, declared once and applied by src/bootstrap_teams.py.
+#
+#   uv run --with pyyaml python src/bootstrap_teams.py --dry-run   # show the plan
+#   uv run --with pyyaml python src/bootstrap_teams.py             # apply
+#
+# Why this file exists: teams and keys used to be created by pasting curl from
+# README, so the only record of who has what was the database. The `models`
+# allowlist in particular is easy to get wrong -- miss a fallback target and the
+# fallback is rejected by auth, which looks like the provider failing. The script
+# derives `models` from the gateway's own /v1/models, so it cannot drift.
+#
+# budget_duration / duration are relative windows ("30d", "90d", "24h"), never
+# absolute dates -- LiteLLM resets the counter each window.
+#
+# Budgets in USD only bite once deployments declare real per-token pricing. While
+# every input_cost_per_token is 0.0, spend stays $0 and max_budget never fires;
+# rpm_limit / tpm_limit are the limits actually doing work today. See the PRICING
+# RULE comment in src/config.yaml.
+
+teams:
+  - team_alias: default-team
+    # "*" = every business alias the gateway exposes, minus never_grant below.
+    # List names explicitly to narrow it.
+    aliases: ["*"]
+    max_budget: 50
+    budget_duration: 30d
+    rpm_limit: 60
+    tpm_limit: 400000
+    keys:
+      # Keys are create-only: the plaintext is returned once, at creation. An
+      # existing key_alias is reported and left alone -- to rotate, delete it in
+      # the Admin UI (or POST /key/delete) and re-run.
+      - key_alias: default-team-prod
+        rpm_limit: 30
+        tpm_limit: 200000
+        max_budget: 25
+        budget_duration: 30d
+        duration: 90d
+
+  # Template for the next team. `aliases` narrower than "*" is the point of
+  # having separate teams at all.
+  # - team_alias: team-abc
+  #   aliases: [router, summarizer]
+  #   max_budget: 10
+  #   budget_duration: 30d
+  #   rpm_limit: 20
+  #   tpm_limit: 100000
+  #   keys:
+  #     - key_alias: team-abc-prod
+  #       rpm_limit: 10
+  #       max_budget: 5
+  #       budget_duration: 30d
+  #       duration: 90d
+
+# Model groups no team may call, whatever `aliases` says. fallback-probe's
+# primary points at the discard port on purpose; only the master key needs it.
+never_grant:
+  - fallback-probe
+  - fallback-probe-fb1

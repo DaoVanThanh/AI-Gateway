@@ -58,6 +58,34 @@ TOOLS='{"model":"supervisor","messages":[{"role":"user","content":"What is the w
 req "tools" "$TOOLS"
 echo "$BODY" | grep -q '"tool_calls"' && ok "tool_calls returned" || bad "no tool_calls (model may answer directly — inspect manually)"
 
+say "unified API: endpoints beyond /chat/completions"
+# The proxy exposes these with no extra config, so they are easy to assume rather
+# than verify. A client library picking the wrong one fails at integration time.
+
+# Anthropic-shaped endpoint, same virtual key, same alias.
+MSG="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"model":"worker","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' \
+  "$BASE/v1/messages")"
+[ "$MSG" = "200" ] && ok "/v1/messages (Anthropic format) works" \
+  || bad "/v1/messages returned HTTP $MSG — clients using the Anthropic SDK will fail"
+
+# Embeddings, and the dimension count that a semantic cache would have to match.
+EMB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"model":"embedding","input":"smoke probe"}' "$BASE/v1/embeddings")"
+if echo "$EMB" | grep -q '"embedding"'; then
+  DIM="$(echo "$EMB" | tr ',' '\n' | grep -c '^\s*-\?[0-9]')"
+  ok "/v1/embeddings works (~${DIM} dimensions — must match qdrant vector_size if semantic cache is enabled)"
+else
+  bad "/v1/embeddings failed: $(echo "$EMB" | head -c 200) — verify the NIM model id in config.yaml"
+fi
+
+# Wildcard passthrough: reach a model that is not declared as its own group.
+WC="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
+  -d '{"model":"openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}' \
+  "$BASE/v1/chat/completions")"
+[ "$WC" = "200" ] && ok "wildcard group openrouter/* reaches an undeclared model" \
+  || bad "wildcard passthrough returned HTTP $WC"
+
 say "load balancing: one alias must be served by >1 deployment"
 # The proof that a group actually holds several deployments. Before Phase 2 every
 # group held one, so routing_strategy had nothing to balance and this would fail.
@@ -127,10 +155,55 @@ req "nocache-2" "$Q"; T1=$(date +%s%N)
 D=$(( (T1 - T0) / 1000000 ))
 [ "$D" -gt 300 ] && ok "supervisor repeat still slow (${D}ms — not cached)" || bad "supervisor repeat suspiciously fast (${D}ms) — check gateway_hooks.py loaded"
 
-say "guardrails (only if presidio profile is up — skipped errors are OK otherwise)"
-G='{"model":"worker","guardrails":["presidio-pii"],"messages":[{"role":"user","content":"My email is test.user@example.com, summarize this."}]}'
+say "guardrails: PII must actually be masked, not merely accepted"
+# The old version only checked that the call did not error, which passed happily
+# while the guardrail was commented out. These assert on observable behaviour.
+PRESIDIO="${PRESIDIO_ANALYZER_URL:-http://localhost:5002}"
+
+# 1. Analyzer reachable at all.
+if curl -fsS "$PRESIDIO/health" >/dev/null 2>&1; then
+  ok "presidio-analyzer healthy"
+
+  # 2. Built-in recognizers.
+  A_EMAIL="$(curl -sS -X POST "$PRESIDIO/analyze" -H 'Content-Type: application/json' \
+    -d '{"text":"contact me at test.user@example.com","language":"en"}')"
+  echo "$A_EMAIL" | grep -q 'EMAIL_ADDRESS' \
+    && ok "EMAIL_ADDRESS detected" \
+    || bad "analyzer did not detect EMAIL_ADDRESS — built-ins broken"
+
+  # 3. The Vietnamese registry. Failing here means RECOGNIZER_REGISTRY_CONF_FILE
+  #    did not load and Presidio silently fell back to built-ins only.
+  A_VN="$(curl -sS -X POST "$PRESIDIO/analyze" -H 'Content-Type: application/json' \
+    -d '{"text":"CCCD cua toi la 001234567890, sdt 0912345678","language":"en"}')"
+  echo "$A_VN" | grep -q 'VN_CCCD' \
+    && ok "VN_CCCD detected (vn_recognizers.yaml loaded)" \
+    || bad "VN_CCCD NOT detected — RECOGNIZER_REGISTRY_CONF_FILE did not load, Vietnamese PII is unprotected"
+  echo "$A_VN" | grep -q 'VN_PHONE' \
+    && ok "VN_PHONE detected" \
+    || bad "VN_PHONE not detected — check the regex in vn_recognizers.yaml"
+else
+  bad "presidio-analyzer unreachable at $PRESIDIO — guardrails cannot work"
+fi
+
+# 4. End to end through the gateway: the email must not survive into the prompt.
+#    output_parse_pii restores originals in the RESPONSE, so this asserts on the
+#    guardrail not erroring plus the request being accepted; the masking itself is
+#    proven by step 2/3 above and by LangSmith traces.
+G='{"model":"worker","guardrails":["presidio-pii"],"max_tokens":16,"messages":[{"role":"user","content":"My email is test.user@example.com and my CCCD is 001234567890. Reply OK."}]}'
 GB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' -d "$G" "$BASE/v1/chat/completions")"
-echo "$GB" | grep -q '"error"' && printf '   SKIP/CHECK: guardrail call errored (profile not up or Phase 6 not enabled)\n' || ok "guardrail request accepted"
+if echo "$GB" | grep -q '"error"'; then
+  bad "guardrail request errored: $(echo "$GB" | head -c 200)"
+else
+  ok "gateway accepted a request with guardrails: [presidio-pii]"
+fi
+
+# 5. BLOCK entities must be rejected, not cleaned up. 4111... is the standard
+#    Visa test number, not a real card.
+GC='{"model":"worker","guardrails":["presidio-pii"],"max_tokens":16,"messages":[{"role":"user","content":"Charge card 4111111111111111 please."}]}'
+GCB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' -d "$GC" "$BASE/v1/chat/completions")"
+echo "$GCB" | grep -qi 'blocked\|violat\|guardrail\|"error"' \
+  && ok "CREDIT_CARD blocked" \
+  || bad "credit card was NOT blocked — pii_entities_config CREDIT_CARD: BLOCK is not taking effect"
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

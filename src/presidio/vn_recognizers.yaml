@@ -1,0 +1,84 @@
+# Vietnamese PII recognizers for Presidio. Mounted into presidio-analyzer and
+# selected with RECOGNIZER_REGISTRY_CONF_FILE (see docker-compose.yml).
+#
+# Presidio's built-ins cover EMAIL_ADDRESS, PHONE_NUMBER, PERSON, CREDIT_CARD,
+# IBAN_CODE and friends, but nothing Vietnam-specific. These three entities are
+# the ones that actually show up in local support and HR traffic.
+#
+# VERIFY THE REGISTRY LOADED — a mistyped env var or path makes Presidio fall
+# back to built-ins only, and nothing complains. src/smoke.sh sends a fake CCCD
+# for exactly this reason: if that assertion fails, the registry did not load.
+# Manual check:
+#   curl -s -X POST http://localhost:5002/analyze -H 'Content-Type: application/json' \
+#     -d '{"text":"CCCD cua toi la 001234567890","language":"en"}' | jq
+# An empty result means built-ins only.
+#
+# Entities listed here must ALSO appear in pii_entities_config in src/config.yaml,
+# otherwise they are detected and then ignored.
+#
+# supported_language is "en": the container ships the English spaCy model. These
+# recognizers are pure regex plus context words, so they work on Vietnamese text
+# regardless — but PERSON detection on Vietnamese names stays weak until a
+# Vietnamese NLP model is added. Do not assume names are masked.
+
+recognizers:
+  # Căn cước công dân — 12 digits since 2021. \b\d{12}\b alone also matches any
+  # other 12-digit number, hence the low base score plus context words: Presidio
+  # raises the score when one of those appears nearby.
+  - name: "VN_CCCD_Recognizer"
+    supported_entity: "VN_CCCD"
+    supported_language: "en"
+    patterns:
+      - name: "cccd_12_digits"
+        regex: "\\b\\d{12}\\b"
+        score: 0.45
+      - name: "cmnd_9_digits"          # old CMND, still on file in older records
+        regex: "\\b\\d{9}\\b"
+        score: 0.3
+    context:
+      - "cccd"
+      - "cmnd"
+      - "can cuoc"
+      - "căn cước"
+      - "chung minh"
+      - "chứng minh"
+      - "so dinh danh"
+      - "số định danh"
+
+  # Mobile numbers: +84 or leading 0, then a valid carrier prefix (3/5/7/8/9)
+  # and 8 digits. Kept separate from Presidio's PHONE_NUMBER, which misses the
+  # +84 form often enough to matter.
+  - name: "VN_Phone_Recognizer"
+    supported_entity: "VN_PHONE"
+    supported_language: "en"
+    patterns:
+      - name: "vn_mobile_plus84"
+        regex: "\\+84[\\s.-]?(?:3|5|7|8|9)\\d{8}\\b"
+        score: 0.7
+      - name: "vn_mobile_leading_zero"
+        regex: "\\b0(?:3|5|7|8|9)\\d{8}\\b"
+        score: 0.6
+    context:
+      - "dien thoai"
+      - "điện thoại"
+      - "sdt"
+      - "sđt"
+      - "so dt"
+      - "hotline"
+      - "zalo"
+
+  # Mã số thuế: 10 digits, optionally -NNN for a branch. Low base score because
+  # a bare 10-digit run is common; context carries this one.
+  - name: "VN_TaxID_Recognizer"
+    supported_entity: "VN_MST"
+    supported_language: "en"
+    patterns:
+      - name: "mst_10_or_13"
+        regex: "\\b\\d{10}(?:-\\d{3})?\\b"
+        score: 0.35
+    context:
+      - "mst"
+      - "ma so thue"
+      - "mã số thuế"
+      - "tax code"
+      - "tax id"

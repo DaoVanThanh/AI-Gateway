@@ -1,0 +1,38 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 15s
+
+  # The ledger. Easy to forget and the one that gives EXACT numbers: Prometheus
+  # counters reset when the gateway restarts, so spend and cache-hit dashboards
+  # built on them under-report. LiteLLM_SpendLogs is one row per request and
+  # already carries cache_hit, cache_key, model_group, team_id, spend,
+  # total_tokens and request_duration_ms — no join with Qdrant or Redis needed.
+  #
+  # Read-only user recommended:
+  #   CREATE USER grafana_ro PASSWORD '...';
+  #   GRANT USAGE ON SCHEMA litellm TO grafana_ro;
+  #   GRANT SELECT ON ALL TABLES IN SCHEMA litellm TO grafana_ro;
+  # Point it at a replica in production, never the primary.
+  #
+  # WARNING: cache_hit is a TEXT column, not a boolean. Check the real values
+  # before trusting any dashboard built on it:
+  #   SELECT DISTINCT cache_hit, count(*) FROM litellm."LiteLLM_SpendLogs" GROUP BY 1;
+  - name: Postgres-ledger
+    type: postgres
+    access: proxy
+    url: ${GF_LEDGER_HOST}:${GF_LEDGER_PORT}
+    user: ${GF_LEDGER_USER}
+    database: ${GF_LEDGER_DB}
+    secureJsonData:
+      password: ${GF_LEDGER_PASSWORD}
+    jsonData:
+      sslmode: disable
+      postgresVersion: 1500
+      timescaledb: false

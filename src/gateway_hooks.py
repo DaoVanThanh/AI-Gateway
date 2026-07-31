@@ -17,8 +17,14 @@ from typing import Optional
 
 from litellm.integrations.custom_logger import CustomLogger
 
-# Aliases allowed to hit/store cache (mirrors gateway.yaml aliases.*.cache.enabled)
-CACHE_ALLOWED_GROUPS = {"router"}
+# Model groups allowed to hit/store cache. Everything else is forced to bypass.
+#   router     - classification calls at temperature 0 (legacy cache.enabled)
+#   embedding  - embeddings are deterministic, so caching them is a large saving
+#                when an app re-indexes a RAG corpus over unchanged chunks.
+#                Requires "aembedding"/"embedding" in cache_params.supported_call_types.
+# Adding a group here without adding its call type there (or vice versa) silently
+# does nothing, which is why both sides carry a comment pointing at the other.
+CACHE_ALLOWED_GROUPS = {"router", "embedding"}
 
 
 class GatewayPolicyHook(CustomLogger):

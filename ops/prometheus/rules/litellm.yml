@@ -1,0 +1,85 @@
+# Alert rules for the LLM gateway.
+#
+# IMPORTANT — only the `up`-based rules below are active. `up` is synthesised by
+# Prometheus itself, so it is correct on every version. The litellm_* metric
+# names change between LiteLLM releases, and a rule referencing a metric that
+# does not exist evaluates to "no data" forever: it never fires and never warns
+# you that it is dead. That failure mode is worse than having no rule.
+#
+# Fill in the commented rules with the real names from your build:
+#   curl -s localhost:4000/metrics -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+#     | grep -o '^litellm_[a-z_]*' | sort -u
+#
+# Then uncomment, and confirm each one is live:
+#   curl -s localhost:9090/api/v1/rules | jq '.data.groups[].rules[] | {name, health}'
+# `health: "ok"` with a non-empty evaluation means it is really watching.
+
+groups:
+  - name: gateway-availability
+    rules:
+      - alert: LiteLLMDown
+        expr: up{job="litellm"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LiteLLM gateway is not scrapeable"
+          description: >-
+            Prometheus cannot reach {{ $labels.instance }}. Either the container
+            is down or /metrics is rejecting the bearer token (LiteLLM requires
+            auth on /metrics from v1.85.0 — check ops/prometheus/litellm_key).
+
+      - alert: SupportingServiceDown
+        expr: up{job=~"postgres|redis"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.job }} exporter is down"
+          description: >-
+            Redis down does not stop the gateway, it stops shared rate limiting:
+            each replica then counts rpm alone and they jointly exceed the
+            provider quota, which surfaces as provider 429s rather than as a
+            Redis problem. Postgres down stops spend logging and new-key auth.
+
+  # ---------------------------------------------------------------------------
+  # TEMPLATES — replace <metric> with real names before uncommenting.
+  # ---------------------------------------------------------------------------
+  # - name: gateway-quality
+  #   rules:
+  #     - alert: HighFailureRate
+  #       expr: |
+  #         sum(rate(<failed_requests_metric>[5m]))
+  #           / clamp_min(sum(rate(<total_requests_metric>[5m])), 0.001) > 0.05
+  #       for: 5m
+  #       labels: {severity: critical}
+  #       annotations:
+  #         summary: ">5% of gateway requests are failing"
+  #
+  #     - alert: DeploymentCooledDown
+  #       # Exclude fallback-probe*: its primary points at the discard port on
+  #       # purpose, so it is ALWAYS unhealthy. Alerting on it trains people to
+  #       # ignore this alert.
+  #       expr: <cooldown_metric>{model_name!~"fallback-probe.*"} > 0
+  #       for: 10m
+  #       labels: {severity: warning}
+  #       annotations:
+  #         summary: "{{ $labels.model_name }} has been in cooldown for 10m"
+  #         description: "Traffic is riding on fallbacks. Check the provider."
+  #
+  #     - alert: TeamBudgetNearlyExhausted
+  #       # Only meaningful once deployments declare real per-token pricing.
+  #       # While every input_cost_per_token is 0.0, spend stays $0 and this
+  #       # never fires. See the PRICING RULE comment in src/config.yaml.
+  #       expr: <remaining_team_budget_metric> / <max_team_budget_metric> < 0.10
+  #       for: 5m
+  #       labels: {severity: warning}
+  #       annotations:
+  #         summary: "team {{ $labels.team }} is below 10% of its budget"
+  #
+  #     - alert: SlowResponses
+  #       expr: histogram_quantile(0.99, sum(rate(<latency_bucket_metric>[10m])) by (le)) > 30
+  #       for: 10m
+  #       labels: {severity: warning}
+  #       annotations:
+  #         summary: "p99 gateway latency above 30s"

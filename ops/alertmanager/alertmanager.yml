@@ -1,0 +1,64 @@
+# Alertmanager routing for the LLM gateway.
+#
+# DEFAULT: alerts are collected and visible at http://localhost:9093 but not sent
+# anywhere. This starts cleanly with no secrets present. An empty or missing
+# slack_api_url_file makes Alertmanager refuse to start, which would take the
+# whole stack down over a notification channel — not worth it.
+#
+# To turn on Slack:
+#   1. grep '^SLACK_WEBHOOK_URL=' .env | cut -d= -f2- > ops/alertmanager/slack_url
+#   2. uncomment the slack_url volume in docker-compose.yml
+#   3. uncomment `slack_api_url_file` and both slack_configs blocks below
+#   4. change route.receiver to slack-warning and the sub-route to slack-critical
+#   5. docker compose up -d alertmanager && docker compose logs alertmanager
+#
+# NOTE: separate from LiteLLM's general_settings.alerting, which posts budget and
+# provider-outage messages straight to Slack. Prometheus/Alertmanager covers
+# infrastructure (container down, exporter down); LiteLLM covers gateway
+# semantics (budget exceeded, request hanging). Keep both.
+
+global:
+  resolve_timeout: 5m
+  # slack_api_url_file: /etc/alertmanager/slack_url
+
+route:
+  receiver: collect-only
+  group_by: ["alertname", "job"]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers:
+        - severity = "critical"
+      receiver: collect-only
+      repeat_interval: 1h
+
+receivers:
+  # Sends nothing. Alerts are still grouped, stored and shown in the UI.
+  - name: collect-only
+
+  # - name: slack-critical
+  #   slack_configs:
+  #     - channel: "#llm-gateway-alerts"
+  #       send_resolved: true
+  #       title: "CRITICAL {{ .CommonLabels.alertname }}"
+  #       text: >-
+  #         {{ range .Alerts }}{{ .Annotations.summary }}
+  #         {{ .Annotations.description }}
+  #         {{ end }}
+  #
+  # - name: slack-warning
+  #   slack_configs:
+  #     - channel: "#llm-gateway-alerts"
+  #       send_resolved: true
+  #       title: "{{ .CommonLabels.alertname }}"
+  #       text: >-
+  #         {{ range .Alerts }}{{ .Annotations.summary }}
+  #         {{ .Annotations.description }}
+  #         {{ end }}
+
+inhibit_rules:
+  # A down gateway makes every quality alert noise.
+  - source_matchers: [alertname = "LiteLLMDown"]
+    target_matchers: [severity = "warning"]
+    equal: ["job"]

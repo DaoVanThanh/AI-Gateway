@@ -4,6 +4,9 @@
 secrets/
 *.local.yaml
 *.local.yml
+# secret material mounted into the observability containers
+ops/prometheus/litellm_key
+ops/alertmanager/slack_url
 
 # runtime state of containers (recreatable; never in git)
 qdrant_data/
