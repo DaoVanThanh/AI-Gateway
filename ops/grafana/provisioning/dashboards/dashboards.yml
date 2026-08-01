@@ -1,0 +1,17 @@
+apiVersion: 1
+
+providers:
+  - name: llm-gateway
+    orgId: 1
+    folder: "LLM Gateway"
+    type: file
+    # Provisioned dashboards are read-only in the UI on purpose: an edit made in
+    # the browser is silently reverted on the next Grafana restart, and the file
+    # in git is the version that survives. To change a panel, edit the JSON here.
+    # To experiment, use "Save as..." to make a copy Grafana owns.
+    disableDeletion: false
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/provisioning/dashboards
+      foldersFromFilesStructure: false

@@ -24,7 +24,10 @@ from litellm.integrations.custom_logger import CustomLogger
 #                Requires "aembedding"/"embedding" in cache_params.supported_call_types.
 # Adding a group here without adding its call type there (or vice versa) silently
 # does nothing, which is why both sides carry a comment pointing at the other.
-CACHE_ALLOWED_GROUPS = {"router", "embedding"}
+#   embedding-* - every embedding group, plus the "embedding" pointer clients use.
+#                 The hook sees whatever the client sent, so both the alias and
+#                 the concrete group names have to be listed.
+CACHE_ALLOWED_GROUPS = {"router", "embedding", "embedding-google", "embedding-nvidia"}
 
 
 class GatewayPolicyHook(CustomLogger):

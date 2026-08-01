@@ -2,34 +2,117 @@
 
 Gateway LLM nội bộ trên nền **LiteLLM Proxy** (self-host, Docker, port 4000). Phục vụ các app LangChain/LangGraph qua API OpenAI-compatible, nhiều team dùng chung với virtual key + budget riêng.
 
+## Tìm tài liệu ở đâu
+
+| Cần gì | Ở đâu |
+|---|---|
+| **Chạy service, port, credential, health check** | [PRODUCTION-ARCHITECTURE.md](PRODUCTION-ARCHITECTURE.md) **§15** |
+| Dựng lần đầu từ số 0 | README này, mục **Dựng lần đầu** bên dưới |
+| Client gọi gateway thế nào | README này, mục **Client** — chi tiết hơn ở [ARCHITECTURE.md](ARCHITECTURE.md) §C |
+| Còn thiếu gì để lên production | [PRODUCTION-ARCHITECTURE.md](PRODUCTION-ARCHITECTURE.md) §14 |
+| Key nào chưa có, lấy ở đâu | [PRODUCTION-ARCHITECTURE.md](PRODUCTION-ARCHITECTURE.md) §16 |
+| Trạng thái đo thật (throughput, cái gì đã chạy) | [PRODUCTION-ARCHITECTURE.md](PRODUCTION-ARCHITECTURE.md) §13 |
+| Kiến trúc, diagram, vì sao thiết kế vậy | [ARCHITECTURE.md](ARCHITECTURE.md) §1–6 |
+| Lỗi thường gặp | [ARCHITECTURE.md](ARCHITECTURE.md) §G |
+
+## Trạng thái 11 phase (2026-08-01)
+
+13 container chạy, `src/smoke.sh` **59/59**.
+
+| Phase | Nội dung | Trạng thái |
+|---|---|---|
+| 0 | git + đóng lỗ bảo mật + log rotation | ✅ |
+| 1 | Sửa 6 defect "im lặng sai" + config production | ✅ |
+| 2 | LB thật (2 deployment/group) + fallback đủ lớp | ✅ |
+| 3 | Prometheus / Grafana / Alertmanager / exporter | ✅ |
+| 4 | Virtual key & budget as-code (`teams.yaml`) | ✅ code xong — **chưa apply**, xem B2 |
+| 5 | Guardrails Presidio + PII tiếng Việt | ✅ |
+| 6 | Mở rộng unified API (wildcard, embedding, `/v1/messages`) | ✅ |
+| 7 | Semantic cache Qdrant | ⛔ **đo rồi, quyết định bỏ** — exact cache đã hit 67.7% trên `router`, ngưỡng bỏ của plan là 40% |
+| 8 | OTel → Tempo + Loki + metric gateway | ✅ |
+| 9 | TLS edge + HA | ◐ Caddy xong; replica/PgBouncer/Postgres replica **bỏ có chủ ý** vì 1 node |
+| 10 | Bump LiteLLM, xoá `legacy/`, SOPS, backup, CI gate | ❌ chưa |
+
+**Còn chặn để lên production** — chi tiết ở [PRODUCTION-ARCHITECTURE.md](PRODUCTION-ARCHITECTURE.md) §14:
+
+| | Việc | Vì sao chặn |
+|---|---|---|
+| B1 | Nâng quota provider | Trần đo được **0.9 req/s**. OpenRouter đã chạm `free-models-per-day` |
+| B2 | Chạy `bootstrap_teams.py` thật | `secrets/keys/` còn rỗng; app vẫn đang dùng master key |
+| B3 | Đổi port Caddy + DNS | Caddy chạy rồi nhưng bind loopback → máy khác chưa vào được |
+| B4 | Secrets ra khỏi plaintext | `.env` đang là plaintext |
+| B5 | `LITELLM_SALT_KEY` ra 2 nơi độc lập | Mất = mất toàn bộ creds mã hoá, **không phục hồi được** |
+| B6 | Git remote | 17 commit, repo chỉ tồn tại trên ổ D |
+| B7 | Backup Postgres + **test restore** | Chưa backup lần nào. DB nằm trong docker volume — backup thư mục project **không** chứa nó |
+| B8 | Đổi `DB_PASSWORD` | Yếu, chưa từng đổi, và đã lọt vào git history. **Làm trước B6** — thêm remote trước là đẩy password lên server |
+
+Ba lệnh dùng nhiều nhất:
+
+```bash
+docker compose ps
+```
+
+```bash
+docker compose logs litellm --tail 80 -f
+```
+
+**Sau mỗi lần restart Docker Desktop** phải bật DB trước, nếu không gateway đứng `unhealthy` với lỗi Prisma trông y như lỗi config:
+
+```bash
+docker start pgvector redis && docker compose up -d
+```
+
+Sau **mọi** lần sửa `src/config.yaml` — phải `--force-recreate`, `restart` không đủ vì file mount `:ro`:
+
+```bash
+docker compose up -d --force-recreate litellm && LITELLM_MASTER_KEY=sk-... bash src/smoke.sh
+```
+
+Giao diện web: Admin UI `localhost:4000/ui` · Grafana `localhost:3000` · Prometheus `localhost:9090` · Alertmanager `localhost:9093`. Login nằm trong `.env` (`UI_*`, `GF_ADMIN_*`).
+
+Vào Grafana → folder **LLM Gateway** → dashboard *overview*: rate/error/latency lấy từ span, spend + cache hit lấy từ Postgres, log gateway lấy từ Loki. Trace xem ở Explore → datasource **Tempo**.
+
+Cổng debug (loopback, không auth — đừng bind ra ngoài): collector metrics `localhost:8889` · Tempo `localhost:3200` · Loki `localhost:3100` · TLS edge `https://localhost:8443` (cert CA nội bộ của Caddy, cần `curl -k`).
+
 ## 8 tính năng
 
 | # | Tính năng | Cách đáp ứng |
 |---|---|---|
 | 1 | Unified API | `/v1/chat/completions`, `/v1/messages` (Anthropic), `/v1/embeddings`, `/v1/responses`, `/v1/rerank`. Alias: `supervisor`, `worker`, `router`, `summarizer`, `embedding` + wildcard `openrouter/*`, `nvidia_nim/*` |
-| 2 | Automatic Fallbacks | Retry sang deployment khác cùng group, + `context_window_fallbacks` / `content_policy_fallbacks` / `default_fallbacks` ([src/config.yaml](src/config.yaml)) |
+| 2 | Automatic Fallbacks | Retry sang deployment khác cùng group, + chuỗi `fallbacks` khai báo tường minh từng group, `context_window_fallbacks`, `content_policy_fallbacks` ([src/config.yaml](src/config.yaml)). **Không** dùng `default_fallbacks` — catch-all trỏ group về chính nó |
 | 3 | Smart Routing | `usage-based-routing-v2` (theo rpm headroom) + `enable_pre_call_checks`; `latency-based`/`cost-based`/`least-busy` để comment sẵn, đổi 1 dòng |
 | 4 | Load Balancing | **2 deployment mỗi alias group** (openrouter + nvidia), `weight` 3:1. `smoke.sh` assert ≥2 `x-litellm-model-id` |
 | 5 | Caching | Redis exact-match + [src/gateway_hooks.py](src/gateway_hooks.py) (cache `router` temp=0 và `embedding`) |
-| 6 | Observability | LangSmith callback + spend logs Postgres + admin UI `/ui` + **Prometheus `/metrics` → Grafana + Alertmanager** (callback `prometheus` có trong bản OSS — claim "enterprise" ở đây trước đó là sai) |
+| 6 | Observability | LangSmith + spend log Postgres + admin UI `/ui` + **OTel → Collector → Tempo (trace) & Prometheus (metric) → Grafana + Alertmanager**, log qua Alloy → Loki. LiteLLM `/metrics` **là enterprise** trên v1.77.7 (boot log nói thẳng); metric gateway lấy từ span qua `spanmetrics` — không cần license |
 | 7 | Guardrails | Presidio PII pre_call + post_call, MASK/BLOCK, kèm recognizer VN (CCCD/SĐT/MST) — chạy thường trú, opt-in per request |
 | 8 | Evals | LangSmith datasets + [src/evals/run_experiments.py](src/evals/run_experiments.py) (LLM-as-judge) |
 
 ## Cấu trúc
 
 ```
-├── docker-compose.yml       # litellm (pin docker.litellm.ai .. main-v1.77.7-stable) + presidio (profile guardrails)
+├── docker-compose.yml       # 13 service. litellm pin docker.litellm.ai .. main-v1.77.7-stable
 ├── .env.example             # copy → .env, điền secrets
 ├── .team-key.txt            # virtual key của default-team (gitignored, sinh lúc dựng)
 ├── src/
 │   ├── config.yaml          # model groups, fallbacks, cache, guardrails — TRÁI TIM của gateway
 │   ├── gateway_hooks.py     # policy hook (cache rule, chỗ đặt force_params)
+│   ├── teams.yaml           # team + budget + rpm/tpm khai báo as-code
+│   ├── bootstrap_teams.py   # apply teams.yaml → /team/new + /key/generate, idempotent
 │   ├── setup.sql            # tạo schema "litellm" trong DB llm_gateway sẵn có
-│   ├── smoke.sh             # test suite — chạy sau mỗi lần dựng/bump version
+│   ├── smoke.sh             # test suite 59 assert — chạy sau mỗi lần dựng/bump version
+│   ├── presidio/            # recognizer PII tiếng Việt (CCCD / SĐT / MST)
 │   └── evals/
 │       ├── run_experiments.py
 │       └── requirements.txt
-├── secrets/                 # vertex-sa.json (gitignored)
+├── ops/                     # config hạ tầng, mount :ro vào container
+│   ├── prometheus/          # scrape config + 6 alert rule
+│   ├── alertmanager/        # routing (mặc định không gửi đi đâu)
+│   ├── grafana/provisioning/  # 4 datasource + dashboard overview
+│   ├── otel/collector.yaml  # ★ xoá prompt khỏi span + sinh metric gateway (miễn phí)
+│   ├── tempo/  loki/        # trace store + log store, mỗi cái giữ 7 ngày
+│   ├── alloy/               # docker log → Loki
+│   └── caddy/Caddyfile      # TLS edge :8443, chặn /ui khỏi edge
+├── secrets/                 # vertex-sa.json + key sinh bởi bootstrap_teams.py (gitignored)
 └── legacy/                  # gateway FastAPI tự build cũ (đã ngừng — xóa khi chắc chắn)
 ```
 
@@ -40,8 +123,13 @@ Gateway LLM nội bộ trên nền **LiteLLM Proxy** (self-host, Docker, port 40
 python -c "import secrets; print('sk-' + secrets.token_urlsafe(32))"   # chạy 2 lần
 cp .env.example .env                          # điền secrets + provider keys
 
-# 2. Hạ tầng: tạo schema litellm trong DB sẵn có (không cần superuser — xem src/setup.sql)
-psql "postgresql://llm_gateway_user:<password>@localhost:5432/llm_gateway" -f src/setup.sql
+# 2. Hạ tầng: Postgres + Redis là CONTAINER Docker của project khác ("everything",
+#    D:\Everything\docker-compose.yml) — không phải service của host. Bật trước:
+docker start pgvector redis
+
+#    Tạo schema litellm (không cần superuser — xem src/setup.sql). Chạy trong
+#    container, vì host có thể không có client psql:
+docker exec -i pgvector psql -U llm_gateway_user -d llm_gateway < src/setup.sql
 
 # 3. Chạy + test
 # BẮT BUỘC trước lần up đầu: tạo file bearer token cho Prometheus.
@@ -53,7 +141,7 @@ LITELLM_MASTER_KEY=sk-... bash src/smoke.sh
 ```
 
 **Bẫy `.env` đã đụng thật (đọc kỹ):**
-- `DB_HOST`/`REDIS_HOST` phải là `host.docker.internal` — gateway chạy TRONG Docker, `localhost` = chính container
+- `DB_HOST`/`REDIS_HOST` phải là `host.docker.internal` — gateway chạy TRONG Docker, `localhost` = chính container. Lưu ý `host.docker.internal` **không** có nghĩa DB nằm trên host: ở máy này DB là 2 container `pgvector` + `redis` publish port ra host, thuộc compose project `everything`. Hệ quả: **stop/restart Docker là mất luôn DB**, không chỉ mất gateway
 - Password có `@` phải URL-encode thành `%40` trong `DATABASE_URL`
 - `DATABASE_URL` phải có đuôi `?schema=litellm` (user DB không có quyền CREATE trên schema public)
 - LiteLLM v1.77.7: pricing phải dùng `input_cost_per_token`/`output_cost_per_token` — tên `*_per_million_tokens` bị đẩy nguyên sang provider → NVIDIA 400

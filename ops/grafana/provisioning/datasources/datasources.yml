@@ -4,16 +4,70 @@ datasources:
   - name: Prometheus
     type: prometheus
     access: proxy
+    uid: prometheus
     url: http://prometheus:9090
     isDefault: true
     jsonData:
       timeInterval: 15s
 
+  # Traces, via the "otel" callback -> otel-collector -> tempo.
+  # The prompts and completions are removed by the collector's attributes/scrub
+  # processor before a span reaches here (see ops/otel/collector.yaml).
+  - name: Tempo
+    type: tempo
+    access: proxy
+    uid: tempo
+    url: http://tempo:3200
+    jsonData:
+      # "Logs for this span" button. filterByTraceID is off because LiteLLM does
+      # not put the trace id in its log lines — matching on time window plus the
+      # gateway container is what actually finds the right lines. Turn the filter
+      # on once the application injects trace ids into its own logs.
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: "-2m"
+        spanEndTimeShift: "2m"
+        filterByTraceID: false
+        filterBySpanID: false
+        customQuery: true
+        query: '{container="llm-gateway"}'
+      # "Metrics for this span" — the same spanmetrics series the alert rules use.
+      # $$ because Grafana expands $VAR in provisioning files from the container
+      # environment; a single $ here would be replaced with an empty string.
+      tracesToMetrics:
+        datasourceUid: prometheus
+        spanStartTimeShift: "-2m"
+        spanEndTimeShift: "2m"
+        queries:
+          - name: "request rate"
+            query: 'sum(rate(traces_span_metrics_calls_total{$$__tags}[5m]))'
+      nodeGraph:
+        enabled: true
+
+  # Container logs, shipped by Alloy. Retention is 7 days (ops/loki/loki.yaml);
+  # docker's own json-file logs rotate at 50m x 5, so anything older than a few
+  # busy hours exists only here.
+  - name: Loki
+    type: loki
+    access: proxy
+    uid: loki
+    url: http://loki:3100
+    jsonData:
+      # Turns a trace id appearing in a log line into a link to Tempo. Nothing
+      # produces such lines today — LiteLLM does not log its trace id — so this
+      # stays dormant until the application logs one. Harmless meanwhile.
+      derivedFields:
+        - name: TraceID
+          matcherRegex: '"trace_id"\s*:\s*"([a-f0-9]{32})"'
+          url: "$${__value.raw}"
+          datasourceUid: tempo
+
   # The ledger. Easy to forget and the one that gives EXACT numbers: Prometheus
   # counters reset when the gateway restarts, so spend and cache-hit dashboards
   # built on them under-report. LiteLLM_SpendLogs is one row per request and
   # already carries cache_hit, cache_key, model_group, team_id, spend,
-  # total_tokens and request_duration_ms — no join with Qdrant or Redis needed.
+  # total_tokens; latency is endTime - startTime (there is NO request_duration_ms
+  # column on this LiteLLM version). No join with Qdrant or Redis needed.
   #
   # Read-only user recommended:
   #   CREATE USER grafana_ro PASSWORD '...';
@@ -27,6 +81,10 @@ datasources:
   - name: Postgres-ledger
     type: postgres
     access: proxy
+    # Explicit uid, like the three above. Without it Grafana generates a random
+    # one (observed: P576269BD8DDA07FE) and every dashboard panel referencing
+    # this datasource by uid renders empty, with no error worth reading.
+    uid: postgres-ledger
     url: ${GF_LEDGER_HOST}:${GF_LEDGER_PORT}
     user: ${GF_LEDGER_USER}
     database: ${GF_LEDGER_DB}

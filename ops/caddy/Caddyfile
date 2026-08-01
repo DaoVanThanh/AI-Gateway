@@ -1,0 +1,93 @@
+# Caddy — TLS edge in front of the gateway.
+#
+# Callers: mounted read-only into the `caddy` service by docker-compose.yml.
+# Upstream is litellm:4000 on the compose network. Published on 127.0.0.1:8443.
+#
+# WHAT THIS IS FOR
+# Port 4000 is bound to 127.0.0.1 and speaks plain HTTP. That is correct for a
+# single machine and wrong the moment anything else needs to call the gateway:
+# the virtual key travels in an Authorization header, and over HTTP on a LAN that
+# is a key in cleartext. This file is that step, written and tested now so going
+# to production is a port change rather than new untested config.
+#
+# LOCAL (default)      published on 127.0.0.1:8443, cert from Caddy's own CA
+#   curl -k https://localhost:8443/v1/models -H "Authorization: Bearer sk-..."
+#   -k because the CA is local. To drop -k, trust it once:
+#     docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt .
+#     (then import root.crt into the OS/browser trust store)
+#
+# LAN / PRODUCTION      two changes, both outside this file:
+#   1. docker-compose.yml: "127.0.0.1:8443:8443" -> "0.0.0.0:443:8443"
+#   2. .env: CADDY_SITE=https://gateway.example.com  CADDY_TLS=ops@example.com
+#      (a real hostname + email switches tls from the local CA to Let's Encrypt;
+#       ACME needs port 80 and 443 reachable from the internet)
+
+{
+	# The admin API can rewrite Caddy's whole config at runtime and ships with no
+	# authentication. Nothing here uses it.
+	admin off
+	auto_https disable_redirects
+	log {
+		output stdout
+		format json
+		level WARN
+	}
+}
+
+{$CADDY_SITE:https://localhost:8443} {
+	tls {$CADDY_TLS:internal}
+
+	# Access log to stdout -> docker -> Alloy -> Loki, same path as every other
+	# container. This is the only place a request is recorded before it reaches
+	# LiteLLM, so it is what shows a request that was rejected at the edge.
+	log {
+		output stdout
+		format json
+	}
+
+	# route{} runs directives in written order. Without it Caddy applies its own
+	# directive order and reverse_proxy would answer before respond ever ran —
+	# the block below would look configured and do nothing.
+	route {
+		# The admin surface is NOT proxied. Not "proxied and IP-restricted":
+		# restricting by client IP does not work behind published docker ports,
+		# because the NAT rewrites the source address to the bridge gateway, so
+		# every request arrives looking like it came from a private address.
+		# A rule that cannot distinguish local from remote is worse than no rule.
+		#
+		# Admin work goes over the loopback port instead: http://127.0.0.1:4000/ui
+		# on the host itself, which is already bound to loopback.
+		@admin path /ui /ui/* /sso /sso/* /key/* /team/* /user/* /customer/* /organization/* /config/* /model/new /model/delete /metrics
+		respond @admin "admin surface is not exposed through the edge proxy — use http://127.0.0.1:4000 on the gateway host" 403
+
+		reverse_proxy litellm:4000 {
+			# -1 disables response buffering. Without it Caddy holds streamed
+			# chunks and every stream:true client appears to hang until the
+			# completion finishes — the single most common reverse-proxy bug in
+			# front of an LLM API.
+			flush_interval -1
+
+			transport http {
+				dial_timeout 5s
+				# No response timeout on purpose: a long completion is not a
+				# stuck request. LiteLLM already enforces its own per-deployment
+				# `timeout` and general_settings.request_timeout.
+			}
+
+			header_up X-Forwarded-Proto {scheme}
+		}
+	}
+
+	# 25 MB. Large enough for a long conversation with attachments, small enough
+	# that a runaway client cannot make the gateway buffer gigabytes.
+	request_body {
+		max_size 25MB
+	}
+}
+
+# NOT CONFIGURED HERE — deliberate:
+#   rate limiting   the rate_limit directive is a third-party plugin and needs a
+#                   custom Caddy build. LiteLLM already enforces rpm/tpm per key
+#                   and per deployment, which is the limit that matters.
+#   mTLS            worth it when the callers are services rather than people;
+#                   `tls { client_auth { mode require_and_verify } }`.

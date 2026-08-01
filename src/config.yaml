@@ -173,15 +173,48 @@ model_list:
   # Needed by app-side RAG (the app owns its vector store; the gateway just serves
   # the embedding call, so RAG traffic gets the same budget and spend tracking as
   # chat) and by semantic caching if that is ever switched on.
-  # Verified against NIM on 2026-08-01: 2048 dimensions. If a semantic cache is
-  # ever enabled, qdrant_semantic_cache_vector_size MUST be 2048.
-  # Alternative that also works: nvidia/nv-embed-v1 at 4096 dims (twice the
-  # storage). nvidia/llama-3.2-nv-embedqa-1b-v1 is listed by NIM but errors.
-  # Re-check after any model change:
-  #   curl -s localhost:4000/v1/embeddings -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-  #     -H 'Content-Type: application/json' -d '{"model":"embedding","input":"probe"}' \
-  #     | python -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
-  - model_name: embedding
+  # EMBEDDINGS ARE NOT INTERCHANGEABLE. Unlike the chat aliases above, these must
+  # NEVER be load balanced or failed over between providers: each model produces
+  # vectors in its own space with its own dimension count. Indexing a corpus with
+  # one and querying with another returns plausible garbage, silently, with no
+  # error anywhere. So each model gets its own single-deployment group and the
+  # caller picks one explicitly.
+  #
+  # Switching model = re-embedding the whole corpus. Record which alias produced
+  # each collection; the vectors themselves do not say.
+  #
+  # `embedding` is a pointer, defined in router_settings.model_group_alias below.
+  # Changing the default is a one-line edit there -- subject to the re-index above.
+  #
+  # Dimensions measured 2026-08-01 by calling each provider directly:
+  #   gemini-embedding-001   3072 native, truncatable to 768/1536 (Matryoshka)
+  #   gemini-embedding-2     3072 native
+  #   nemotron-3-embed-1b    2048
+  #   nv-embed-v1            4096
+  #   text-embedding-004     GONE - Google returns 404
+  - model_name: embedding-google
+    litellm_params:
+      model: gemini/gemini-embedding-001
+      api_key: os.environ/GEMINI_API_KEY
+      # Matryoshka truncation: 1536 keeps most of the quality at half the storage
+      # of 3072. VERIFY it survives the gateway -- drop_params: true silently
+      # discards this if LiteLLM does not map it to Google's outputDimensionality,
+      # and you would get 3072-wide vectors without being told. smoke.sh asserts it.
+      dimensions: 1536
+      rpm: 20
+      max_parallel_requests: 4
+      timeout: 30
+      # NO explicit pricing here, deliberately. gemini-embedding-001 is a PAID
+      # model — LiteLLM's own cost map carries input_cost_per_token 1.5e-07.
+      # Writing 0.0 overrides that, embedding spend records as $0, and any budget
+      # covering embeddings silently never fires. That is exactly the D1 defect
+      # the pricing guard in src/smoke.sh exists to catch, and it caught it: the
+      # zeros arrived as a copy-paste when Google embeddings were added.
+      # Omitting the keys lets the cost map price it. Verify:
+      #   curl -s $BASE/model/info -H "Authorization: Bearer $KEY" \
+      #     | jq '.data[] | select(.model_name=="embedding-google") | .model_info.input_cost_per_token'
+
+  - model_name: embedding-nvidia
     litellm_params:
       model: nvidia_nim/nvidia/nemotron-3-embed-1b
       api_key: os.environ/NVIDIA_NIM_API_KEY
@@ -271,6 +304,13 @@ router_settings:
   # can trigger before the call instead of after the provider errors. Get them via:
   #   curl -s $BASE/model/info -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq '.data[].model_info'
   enable_pre_call_checks: true
+  # THE embedding selector. Clients call "embedding"; this decides which model
+  # actually serves it. Switching the target is one line here -- but every vector
+  # already stored was produced by the OLD model and cannot be queried with the
+  # new one, so a switch means re-embedding the corpus. Bump the collection name
+  # on the app side at the same time so a half-migrated index is impossible.
+  model_group_alias:
+    embedding: embedding-google
   # 2 retries now land on the OTHER deployment in the group (cross-provider),
   # which is what the removed -fb1 groups used to do.
   num_retries: 2
@@ -329,7 +369,16 @@ litellm_settings:
   #      tokens, spend, cache_hit. Already a Grafana datasource.
   #   2. "otel" callback -> OTel Collector -> Prometheus/Tempo/Datadog (Phase 8).
   #   3. Set LITELLM_LICENSE and re-add "prometheus".
-  callbacks: [gateway_hooks.proxy_handler_instance]
+  #
+  # "otel" is in `callbacks`, not success_callback/failure_callback, so it covers
+  # both. Endpoint and protocol come from OTEL_* in docker-compose.yml.
+  # THE SPANS CARRY THE FULL PROMPT AND COMPLETION. They are stripped by the
+  # attributes/scrub processor in ops/otel/collector.yaml before anything is
+  # stored — pointing OTEL_ENDPOINT at a different collector without that
+  # processor exports every prompt verbatim.
+  # This is also the free replacement for the enterprise /metrics: the collector
+  # derives RED metrics from these spans (spanmetrics) and Prometheus scrapes it.
+  callbacks: [gateway_hooks.proxy_handler_instance, "otel"]
   # LangSmith observability (LANGSMITH_API_KEY + LANGSMITH_PROJECT from env)
   success_callback: ["langsmith"]
   failure_callback: ["langsmith"]

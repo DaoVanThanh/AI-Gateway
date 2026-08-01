@@ -1,29 +1,34 @@
 # Alert rules for the LLM gateway.
 #
-# IMPORTANT — only the `up`-based rules below are active. `up` is synthesised by
-# Prometheus itself, so it is correct on every version. The litellm_* metric
-# names change between LiteLLM releases, and a rule referencing a metric that
-# does not exist evaluates to "no data" forever: it never fires and never warns
-# you that it is dead. That failure mode is worse than having no rule.
+# IMPORTANT — a rule referencing a metric that does not exist evaluates to
+# "no data" forever: it never fires and never warns you that it is dead. That
+# failure mode is worse than having no rule at all.
 #
-# Fill in the commented rules with the real names from your build:
-#   curl -s localhost:4000/metrics -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
-#     | grep -o '^litellm_[a-z_]*' | sort -u
+# Two kinds of rule are safe against it and both are used below:
+#   - `up`-based rules. Prometheus synthesises `up` itself, so it is correct on
+#     every version of everything.
+#   - rules paired with an absent() canary. GatewaySpanMetricsMissing fires when
+#     the series the gateway-quality group depends on has vanished, which turns
+#     a silent rename into a visible alert.
 #
-# Then uncomment, and confirm each one is live:
+# After any change, confirm each rule is really evaluating:
 #   curl -s localhost:9090/api/v1/rules | jq '.data.groups[].rules[] | {name, health}'
-# `health: "ok"` with a non-empty evaluation means it is really watching.
+# `health: "ok"` with a non-empty evaluation means it is watching.
+# To see the metric names actually available:
+#   curl -s localhost:8889/metrics | grep -E '^[a-z]' | cut -d'{' -f1 | sort -u
 
 groups:
   - name: gateway-availability
     rules:
-      # NOTE: there is deliberately no LiteLLMDown alert. /metrics is an
+      # NOTE: there is still deliberately no LiteLLMDown alert. /metrics is an
       # enterprise feature on the pinned version, so the litellm scrape job is
-      # commented out in prometheus.yml and up{job="litellm"} does not exist. An
-      # alert on a missing series is silent forever — worse than no alert.
-      # Gateway liveness today: the docker healthcheck (restart: unless-stopped)
-      # plus a gap in LiteLLM_SpendLogs, which the Grafana ledger datasource can
-      # alert on. Re-add a real one with LITELLM_LICENSE, or after Phase 8's OTel.
+      # commented out in prometheus.yml and up{job="litellm"} does not exist.
+      # Phase 8's spans do not close this gap either: no traffic produces no
+      # spans, so "gateway down" and "nobody called it" look identical from here.
+      # Gateway liveness today: the docker healthcheck (restart: unless-stopped),
+      # plus a gap in LiteLLM_SpendLogs that the Grafana ledger datasource can
+      # alert on. A real one needs LITELLM_LICENSE or a blackbox-exporter probe
+      # against /health/liveliness.
 
       - alert: SupportingServiceDown
         expr: up{job=~"postgres|redis"} == 0
@@ -38,44 +43,128 @@ groups:
             provider quota, which surfaces as provider 429s rather than as a
             Redis problem. Postgres down stops spend logging and new-key auth.
 
+      - alert: OtelCollectorDown
+        expr: up{job="otel-collector"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "otel-collector is down — no gateway metrics and no traces"
+          description: >-
+            Every rule in the gateway-quality group below reads metrics the
+            collector produces. While it is down those rules have no data, so
+            they cannot fire: this alert is the only thing still watching.
+
   # ---------------------------------------------------------------------------
-  # TEMPLATES — replace <metric> with real names before uncommenting.
-  # ---------------------------------------------------------------------------
-  # - name: gateway-quality
-  #   rules:
-  #     - alert: HighFailureRate
-  #       expr: |
-  #         sum(rate(<failed_requests_metric>[5m]))
-  #           / clamp_min(sum(rate(<total_requests_metric>[5m])), 0.001) > 0.05
-  #       for: 5m
-  #       labels: {severity: critical}
-  #       annotations:
-  #         summary: ">5% of gateway requests are failing"
+  # gateway-quality — Phase 8. These read metrics DERIVED FROM SPANS by the
+  # collector's spanmetrics connector, not from LiteLLM's /metrics (enterprise).
   #
+  # Chain: litellm "otel" callback -> otel-collector:4317 -> spanmetrics
+  #        -> prometheus exporter :8889 -> the otel-collector scrape job.
+  # Break any link and every rule here goes to "no data", which is silent.
+  # GatewaySpanMetricsMissing exists precisely to make that break loud.
+  # ---------------------------------------------------------------------------
+  - name: gateway-quality
+    rules:
+      # THE CANARY FOR THIS WHOLE GROUP. absent() is true when the series does
+      # not exist at all, which is what a renamed metric, a dropped span export
+      # or a broken collector config all look like.
+      #
+      # If this fires, confirm the real name before editing the rules below:
+      #   curl -s localhost:8889/metrics | grep -E '_calls_total|_duration_' | head
+      # The prefix comes from the spanmetrics connector's `namespace`, which
+      # defaults to traces.span.metrics -> traces_span_metrics_*.
+      #
+      # 30m, not 5m: with no traffic there are still no samples for a while
+      # after a restart, and a canary that cries wolf gets muted.
+      - alert: GatewaySpanMetricsMissing
+        expr: absent(traces_span_metrics_calls_total{span_name="litellm_request"})
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "span metrics are missing — every gateway-quality alert is blind"
+          description: >-
+            No traces_span_metrics_calls_total series exists. Check, in order:
+            litellm_settings.callbacks contains "otel";
+            OTEL_EXPORTER=otlp_grpc and OTEL_ENDPOINT=http://otel-collector:4317;
+            curl localhost:8889/metrics returns something;
+            the otel-collector target is up in Prometheus.
+
+      - alert: HighFailureRate
+        # span_name="litellm_request" is REQUIRED, not cosmetic. LiteLLM emits a
+        # span for every internal step — redis, postgres, auth, proxy_pre_call —
+        # and they all land in this same counter. Without the filter the
+        # denominator is dominated by cache lookups (measured: 16 redis spans to
+        # 7 request spans) and a real outage is divided into invisibility.
+        # gen_ai_request_model only exists on litellm_request spans, so the
+        # fallback-probe exclusion only works together with this filter.
+        # clamp_min keeps the ratio defined when the denominator is 0.
+        expr: |
+          sum(rate(traces_span_metrics_calls_total{span_name="litellm_request", status_code="STATUS_CODE_ERROR", gen_ai_request_model!~".*probe-never-answers.*"}[5m]))
+            / clamp_min(sum(rate(traces_span_metrics_calls_total{span_name="litellm_request", gen_ai_request_model!~".*probe-never-answers.*"}[5m])), 0.001) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: ">5% of gateway calls are failing"
+          description: >-
+            Retries and fallbacks each produce their own span, so a raised rate
+            here can mean the primary deployment is failing while users still
+            get answers. Check which model in Grafana before declaring an outage.
+
+      - alert: SlowResponses
+        # Bucket unit is MILLISECONDS (spanmetrics histogram.unit defaults to ms),
+        # so the threshold is 30000, not 30. Getting this wrong gives a rule that
+        # either never fires or always fires.
+        # span_name filter for the same reason as HighFailureRate: a redis span
+        # takes a millisecond and would drag the p99 down to nothing.
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(traces_span_metrics_duration_milliseconds_bucket{span_name="litellm_request"}[10m])) by (le)
+          ) > 30000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p99 gateway latency above 30s"
+
+      # The collector silently dropping data is its own failure mode: spans go
+      # in, nothing comes out, and every other rule reads "no data".
+      #
+      # No _total suffix — the collector's internal counters do not carry one.
+      # Confirmed on 2026-08-01: otelcol_exporter_sent_spans exists; the earlier
+      # name here had _total and would never have matched.
+      # This series does NOT exist until the first failure, which is correct
+      # rather than the silent-rule problem: no series genuinely means no
+      # failures. Confirm the name after any collector bump:
+      #   curl -s localhost:9090/api/v1/label/__name__/values | tr ',' '\n' | grep otelcol_exporter
+      - alert: TraceExportFailing
+        expr: rate(otelcol_exporter_send_failed_spans[5m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "otel-collector is failing to export spans to Tempo"
+
+  # ---------------------------------------------------------------------------
+  # STILL TEMPLATES — these need data the span metrics do not carry.
+  # ---------------------------------------------------------------------------
+  # - name: gateway-budget
+  #   rules:
   #     - alert: DeploymentCooledDown
-  #       # Exclude fallback-probe*: its primary points at the discard port on
-  #       # purpose, so it is ALWAYS unhealthy. Alerting on it trains people to
-  #       # ignore this alert.
+  #       # Router cooldown state is internal to LiteLLM and is NOT on the spans.
+  #       # Available only through the enterprise /metrics endpoint. The visible
+  #       # symptom meanwhile is HighFailureRate above plus traffic shifting to
+  #       # another gen_ai_request_model in Grafana.
   #       expr: <cooldown_metric>{model_name!~"fallback-probe.*"} > 0
-  #       for: 10m
-  #       labels: {severity: warning}
-  #       annotations:
-  #         summary: "{{ $labels.model_name }} has been in cooldown for 10m"
-  #         description: "Traffic is riding on fallbacks. Check the provider."
   #
   #     - alert: TeamBudgetNearlyExhausted
-  #       # Only meaningful once deployments declare real per-token pricing.
-  #       # While every input_cost_per_token is 0.0, spend stays $0 and this
-  #       # never fires. See the PRICING RULE comment in src/config.yaml.
+  #       # Not derivable from spans either. Two ways to get it:
+  #       #   - a Grafana alert on the Postgres-ledger datasource (works today):
+  #       #       SELECT SUM(spend) FROM litellm."LiteLLM_SpendLogs"
+  #       #       WHERE team_id = '...' AND "startTime" > now() - interval '30 days'
+  #       #   - LITELLM_LICENSE + the enterprise /metrics endpoint
+  #       # Either way it stays $0 while every input_cost_per_token is 0.0 —
+  #       # see the PRICING RULE comment in src/config.yaml.
   #       expr: <remaining_team_budget_metric> / <max_team_budget_metric> < 0.10
-  #       for: 5m
-  #       labels: {severity: warning}
-  #       annotations:
-  #         summary: "team {{ $labels.team }} is below 10% of its budget"
-  #
-  #     - alert: SlowResponses
-  #       expr: histogram_quantile(0.99, sum(rate(<latency_bucket_metric>[10m])) by (le)) > 30
-  #       for: 10m
-  #       labels: {severity: warning}
-  #       annotations:
-  #         summary: "p99 gateway latency above 30s"

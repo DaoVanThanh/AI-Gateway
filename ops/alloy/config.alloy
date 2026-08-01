@@ -1,0 +1,111 @@
+// Grafana Alloy — ships every container's stdout to Loki.
+//
+// Callers: mounted read-only into the `alloy` service by docker-compose.yml and
+// passed to `alloy run`. Reads the docker socket, writes to loki:3100.
+//
+// Why Alloy and not Promtail: Promtail reached end of life in March 2026. Alloy
+// is its supported successor and keeps the same docker service discovery, which
+// is what gives every log line a `container` label without any per-service
+// configuration here.
+//
+// SECURITY NOTE — this container mounts /var/run/docker.sock. Read access to the
+// docker socket is enough to read every container's environment, which includes
+// LITELLM_MASTER_KEY and every provider key. It is mounted :ro, which stops
+// container creation but NOT reading. Acceptable on a single developer machine;
+// before this goes on a shared host, put a socket proxy in front that allows only
+// GET /containers/json and /containers/*/logs.
+
+logging {
+  level  = "warn"
+  format = "logfmt"
+}
+
+// Every running container in every compose project on this docker host.
+discovery.docker "stack" {
+  host             = "unix:///var/run/docker.sock"
+  refresh_interval = "15s"
+}
+
+discovery.relabel "stack" {
+  targets = discovery.docker.stack.targets
+
+  // ONLY this compose project. discovery.docker sees every container on the
+  // host, and without this Alloy ships unrelated projects' logs into Loki —
+  // including their whole backlog on first start. Loki rejects entries older
+  // than 7 days and fails the ENTIRE batch they arrive in, so a neighbouring
+  // project's old logs take the gateway's fresh ones down with them.
+  // ALLOY_PROJECT is set in docker-compose.yml; change it there to ship a
+  // different project.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    regex         = sys.env("ALLOY_PROJECT")
+    action        = "keep"
+  }
+
+  // Docker reports names with a leading slash: "/llm-gateway".
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+
+  // stdout vs stderr. LiteLLM writes tracebacks to stderr, so this is the
+  // cheapest first filter when hunting an incident.
+  rule {
+    source_labels = ["__meta_docker_container_log_stream"]
+    target_label  = "stream"
+  }
+
+  // Keeps other compose projects on the same host distinguishable.
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+    target_label  = "project"
+  }
+}
+
+loki.source.docker "stack" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.stack.output
+  labels     = { job = "docker" }
+  forward_to = [loki.process.gateway.receiver]
+}
+
+loki.process "gateway" {
+  // Loki refuses anything older than reject_old_samples_max_age (7 days) and
+  // fails the WHOLE batch it arrives in, so a handful of stale lines from a
+  // long-running container drops the fresh lines batched with them. Dropping
+  // them here keeps that from happening; the counter says how many.
+  stage.drop {
+    older_than          = "168h"
+    drop_counter_reason = "older_than_loki_retention"
+  }
+
+  // JSON parsing is scoped to the gateway container on purpose. Prometheus,
+  // Grafana and Caddy log in logfmt; running a json stage over them would fail
+  // on every line and fill Alloy's own log with parse errors.
+  stage.match {
+    selector = "{container=\"llm-gateway\"}"
+
+    stage.json {
+      expressions = {
+        level   = "level",
+        message = "message",
+      }
+    }
+
+    // `level` is promoted to a label because it has a handful of values and is
+    // the field people filter on. `message` is deliberately NOT promoted: it is
+    // unbounded, and a high-cardinality label is how Loki installations die.
+    stage.labels {
+      values = { level = "level" }
+    }
+  }
+
+  forward_to = [loki.write.default.receiver]
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

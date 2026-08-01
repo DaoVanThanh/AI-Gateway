@@ -1,0 +1,67 @@
+# Loki — log store, single-binary local mode.
+#
+# Callers: mounted read-only into the `loki` service by docker-compose.yml.
+# Alloy pushes to /loki/api/v1/push; Grafana queries it. Port 3100 is not
+# published to the host — reach it through Grafana's Explore tab.
+#
+# Why this matters here: LiteLLM logs one structured line per request
+# (litellm_settings.json_logs: true) including the exception text when a provider
+# fails. Container logs are rotated at 50m x 5 by docker, so without Loki the
+# evidence for anything older than a few hours is already gone.
+
+auth_enabled: false
+
+server:
+  http_listen_port: 3100
+  grpc_listen_port: 9096
+  log_level: warn
+
+common:
+  instance_addr: 127.0.0.1
+  path_prefix: /loki
+  storage:
+    filesystem:
+      chunks_directory: /loki/chunks
+      rules_directory: /loki/rules
+  replication_factor: 1
+  ring:
+    kvstore:
+      store: inmemory
+
+schema_config:
+  configs:
+    # v13 + tsdb is the only combination Loki 3.x accepts for new installs.
+    - from: 2024-04-01
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index:
+        prefix: index_
+        period: 24h
+
+limits_config:
+  # 7 days, matching Tempo. Enforced by the compactor block below — setting it
+  # here alone does nothing and logs grow forever.
+  retention_period: 168h
+  allow_structured_metadata: true
+  volume_enabled: true
+  ingestion_rate_mb: 8
+  ingestion_burst_size_mb: 16
+  # A single container spewing a stack trace per line must not be able to push
+  # the whole stack's log stream over the limit.
+  per_stream_rate_limit: 4MB
+  per_stream_rate_limit_burst: 8MB
+
+compactor:
+  working_directory: /loki/compactor
+  retention_enabled: true
+  delete_request_store: filesystem
+
+ruler:
+  storage:
+    type: local
+    local:
+      directory: /loki/rules
+
+analytics:
+  reporting_enabled: false

@@ -34,6 +34,25 @@ scrape_configs:
   #   static_configs:
   #     - targets: ["litellm:4000"]
 
+  # THE gateway metrics job. Not litellm:4000 — the collector, which derives RED
+  # metrics from the spans LiteLLM exports over OTLP (spanmetrics connector) and
+  # re-exposes the gen_ai.client.* metrics LiteLLM sends directly. This is the
+  # whole reason Phase 8 exists: it is what /metrics would have given, minus the
+  # licence.
+  #   traces_span_metrics_calls_total{status_code=...}       -> error rate
+  #   traces_span_metrics_duration_milliseconds_bucket        -> p99
+  #   gen_ai_client_token_usage_*, gen_ai_client_token_cost_* -> tokens and cost
+  - job_name: otel-collector
+    static_configs:
+      - targets: ["otel-collector:8889"]
+
+  # The collector's own health. A collector that is silently dropping spans says
+  # so ONLY here — otelcol_exporter_send_failed_spans / _enqueue_failed_spans.
+  # Without this job, "no traces" and "collector broken" look identical.
+  - job_name: otel-collector-self
+    static_configs:
+      - targets: ["otel-collector:8888"]
+
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]

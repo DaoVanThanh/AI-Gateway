@@ -6,9 +6,28 @@
 #   # Phase guardrails (Presidio PII):
 #   docker compose --profile guardrails up -d
 #
-# Postgres + Redis are EXISTING external instances — set DATABASE_URL / REDIS_URL in .env
-# (host.docker.internal reaches services on the Docker Desktop host).
-# If they live in another compose network, uncomment the `networks:` blocks below.
+# Postgres + Redis are NOT in this compose file. Set DATABASE_URL / REDIS_URL in .env.
+#
+# On this machine they are ALSO DOCKER CONTAINERS, in a different compose project
+# (verified 2026-08-01):
+#   pgvector  pgvector/pgvector:pg17     project "everything"  D:\Everything\docker-compose.yml
+#   redis     redis/redis-stack:latest   project "everything"  (service name: redis-stack)
+# They publish 5432 / 6379 on the host, which is why host.docker.internal reaches
+# them and why they read as host services from in here. They are not.
+#
+# CONSEQUENCE, learned the hard way: stopping or restarting Docker takes the
+# DATABASE down together with the gateway. Both carry restart: unless-stopped, so
+# they return after a crash — but NOT after anything that stops them deliberately
+# (`docker desktop stop`, `docker stop`). After such a restart:
+#   docker start pgvector redis     # BEFORE docker compose up -d
+# Otherwise the gateway boots, fails Prisma migrate against
+# host.docker.internal:5432, and sits unhealthy while looking like a config fault.
+#
+# The spend ledger and every virtual key live in the docker volume
+# everything_pgvector_data — inside Docker's data disk, not on any path a
+# host-level file backup would see. See PRODUCTION-ARCHITECTURE.md B7.
+#
+# If they ever move onto the same compose network, uncomment the `networks:` blocks.
 
 # Shared log rotation — without a limit Docker json-file logs grow unbounded
 # and fill the disk. Applied to every service via `logging: *default-logging`.
@@ -54,12 +73,32 @@ services:
       # Providers (NVIDIA_NIM_API_KEY maps from legacy NVIDIA_API_KEY name)
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
       NVIDIA_NIM_API_KEY: ${NVIDIA_API_KEY}
+      # Google AI Studio key (AIzaSy...) -> LiteLLM's "gemini/" provider. This is
+      # NOT vertex_ai/, which needs a service-account JSON instead. LiteLLM reads
+      # GEMINI_API_KEY, so the .env name is mapped across here.
+      GEMINI_API_KEY: ${GOOGLE_API_KEY:-}
       # vertex disabled — uncomment when Google/Vertex is set up:
       # VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID}
       # VERTEX_LOCATION: ${VERTEX_LOCATION}
       # Observability
       LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
       LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-llm-gateway-prod}
+      # --- OpenTelemetry (the "otel" callback in src/config.yaml) ---
+      # gRPC, not http, on purpose. LiteLLM's metric exporter is gRPC-only and is
+      # handed the SAME endpoint string as the trace exporter; with otlp_http that
+      # string has to end in /v1/traces, and the metric exporter then posts gRPC
+      # into an HTTP trace path and fails without saying so.
+      OTEL_EXPORTER: ${OTEL_EXPORTER:-otlp_grpc}
+      OTEL_ENDPOINT: ${OTEL_ENDPOINT:-http://otel-collector:4317}
+      # http:// in the endpoint is what tells the gRPC exporter to skip TLS.
+      #
+      # Turns on gen_ai.client.operation.duration / .token.usage / .token.cost as
+      # real OTLP metrics. This is NOT enterprise-gated, unlike /metrics.
+      LITELLM_OTEL_INTEGRATION_ENABLE_METRICS: "true"
+      # Events carry the prompt text as span events, which the collector's
+      # attribute scrubber does NOT reach. Leave off unless you add an event-aware
+      # processor to ops/otel/collector.yaml first.
+      LITELLM_OTEL_INTEGRATION_ENABLE_EVENTS: "false"
       # general_settings.alerting -- unset means LiteLLM skips sending, not an error
       SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
       # Admin UI login (internal network only — never expose 4000 publicly without TLS)
@@ -77,6 +116,7 @@ services:
     depends_on:
       - presidio-analyzer
       - presidio-anonymizer
+      - otel-collector
     healthcheck:
       # Python, not curl: the image is python-based so this always exists, whereas a
       # curl-based check reports "unhealthy" forever and silently if curl is absent.
@@ -189,6 +229,124 @@ services:
     logging: *default-logging
     # networks: [infra]
 
+  # ---- Traces and logs (Phase 8) ----
+  # The gateway's /metrics endpoint is enterprise-gated on the pinned LiteLLM, so
+  # the free route to gateway metrics runs through here: spans -> collector ->
+  # spanmetrics -> Prometheus. Traces also land in Tempo, logs in Loki, and both
+  # are Grafana datasources next to the existing Prometheus and Postgres ones.
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.156.0
+    container_name: llm-otel-collector
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./ops/otel/collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      # Loopback only. An OTLP port open to a network accepts spans from anything
+      # that can route to it, and spans are unauthenticated.
+      - "127.0.0.1:4317:4317"   # OTLP gRPC — litellm, and host apps that trace
+      - "127.0.0.1:4318:4318"   # OTLP HTTP — an app tracing itself shares the
+                                #   trace with the gateway call it makes
+      - "127.0.0.1:8889:8889"   # spanmetrics, for curl while tuning dimensions
+    expose:
+      - "8888"   # collector self-telemetry -> prometheus (in-network only)
+    depends_on:
+      - tempo
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  tempo:
+    image: grafana/tempo:2.10.6
+    container_name: llm-tempo
+    command: ["-config.file=/etc/tempo/tempo.yaml"]
+    volumes:
+      - ./ops/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+      - tempo_data:/var/tempo
+    ports:
+      # Loopback: Grafana reaches it in-network, this is for curl-ing the API
+      # directly when a trace is missing and the question is where it stopped.
+      - "127.0.0.1:3200:3200"
+    expose:
+      - "4317"   # OTLP gRPC <- otel-collector, in-network only
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  loki:
+    image: grafana/loki:3.7.3
+    container_name: llm-loki
+    command: ["-config.file=/etc/loki/loki.yaml"]
+    volumes:
+      - ./ops/loki/loki.yaml:/etc/loki/loki.yaml:ro
+      - loki_data:/loki
+    ports:
+      # Loopback, so `logcli` and curl work from the host without going through
+      # Grafana. Loki has auth_enabled: false — never publish this on 0.0.0.0.
+      - "127.0.0.1:3100:3100"
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  # Log shipper. Promtail reached end of life in March 2026; Alloy is the
+  # supported successor and keeps the docker service discovery that labels each
+  # line with its container name.
+  alloy:
+    image: grafana/alloy:v1.17.1
+    container_name: llm-alloy
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    volumes:
+      - ./ops/alloy/config.alloy:/etc/alloy/config.alloy:ro
+      # SECURITY: read access to the docker socket exposes every container's
+      # environment, which includes LITELLM_MASTER_KEY and the provider keys. :ro
+      # blocks creating containers but not reading them. Fine on one developer
+      # machine; on a shared host put a socket proxy in front that permits only
+      # GET /containers/json and /containers/*/logs.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy_data:/var/lib/alloy/data
+    environment:
+      # Read by sys.env() in config.alloy: which compose project's containers to
+      # ship. Alloy sees EVERY container on the docker host, so without this it
+      # also ingests neighbouring projects — and their whole backlog on first
+      # start, which Loki rejects as too old, failing the batches that carried
+      # the gateway's own lines. Must always have a value: an empty regex on a
+      # `keep` rule matches nothing and Loki just stays silently empty.
+      ALLOY_PROJECT: ${ALLOY_PROJECT:-llm-gateway}
+    depends_on:
+      - loki
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
+  # ---- TLS edge (Phase 9) ----
+  # Single node, so this is not a load balancer — it is the TLS terminator, and
+  # it exists now so that reaching the gateway from a second machine is a port
+  # change rather than untested new config. See ops/caddy/Caddyfile.
+  caddy:
+    image: caddy:2.11.4-alpine
+    container_name: llm-caddy
+    volumes:
+      - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data        # local CA + ACME account; losing it re-issues certs
+      - caddy_config:/config
+    environment:
+      # Defaults give https://localhost:8443 with Caddy's own CA. For a real
+      # hostname set both in .env and change the published port below.
+      CADDY_SITE: ${CADDY_SITE:-https://localhost:8443}
+      CADDY_TLS: ${CADDY_TLS:-internal}
+    ports:
+      # Loopback while everything is on one machine. For LAN or production:
+      #   "0.0.0.0:443:8443"   (and set CADDY_SITE to the real hostname)
+      - "127.0.0.1:8443:8443"
+    depends_on:
+      - litellm
+    restart: unless-stopped
+    logging: *default-logging
+    # networks: [infra]
+
   # ---- PII guardrail backends ----
   # No longer behind a profile: a guardrail that has to be remembered at start-up
   # is a guardrail that is off. The guardrails themselves stay default_on: false
@@ -238,6 +396,11 @@ volumes:
   prometheus_data:
   alertmanager_data:
   grafana_data:
+  tempo_data:
+  loki_data:
+  alloy_data:
+  caddy_data:
+  caddy_config:
 
 # If existing postgres/redis live in another compose project's network:
 # networks:

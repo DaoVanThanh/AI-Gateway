@@ -69,18 +69,38 @@ MSG="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: appl
 [ "$MSG" = "200" ] && ok "/v1/messages (Anthropic format) works" \
   || bad "/v1/messages returned HTTP $MSG — clients using the Anthropic SDK will fail"
 
-# Embeddings, and the dimension count that a semantic cache would have to match.
-EMB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
-  -d '{"model":"embedding","input":"smoke probe"}' "$BASE/v1/embeddings")"
-if echo "$EMB" | grep -q '"embedding"'; then
-  # Count the floats between [ and ] of the first embedding. Commas separate them,
-  # so the count is separators + 1 — an earlier version reported 2047 for 2048.
-  DIM="$(echo "$EMB" | sed 's/.*"embedding": *\[//; s/\].*//' | tr -cd ',' | wc -c)"
-  DIM=$((DIM + 1))
-  ok "/v1/embeddings works — ${DIM} dimensions (qdrant_semantic_cache_vector_size must equal this)"
-else
-  bad "/v1/embeddings failed: $(echo "$EMB" | head -c 200) — verify the NIM model id in config.yaml"
-fi
+# Embeddings. Every alias is checked and its dimension count reported, because
+# embedding models are NOT interchangeable: a corpus indexed with one cannot be
+# queried with another, and nothing errors when you mix them. These numbers are
+# what an app must record alongside each vector collection.
+# Expected 2026-08-01: embedding == embedding-google == 1536, nvidia == 2048.
+emb_dims() { # emb_dims <alias> -> echoes dimension count, non-zero on failure
+  local body n
+  body="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
+          -d "{\"model\":\"$1\",\"input\":\"smoke probe\"}" "$BASE/v1/embeddings")"
+  echo "$body" | grep -q '"embedding"' || return 1
+  # Floats between [ and ]: separators + 1. An earlier version dropped the last
+  # element and reported 2047 for 2048.
+  n="$(echo "$body" | sed 's/.*"embedding": *\[//; s/\].*//' | tr -cd ',' | wc -c)"
+  echo $((n + 1))
+}
+
+for e in embedding embedding-google embedding-nvidia; do
+  if D="$(emb_dims "$e")"; then
+    ok "$e -> ${D} dimensions"
+  else
+    bad "$e failed — check the model id and that its provider key is set (GEMINI_API_KEY for google)"
+  fi
+done
+
+# `embedding` is a model_group_alias pointer. If it ever stops matching its
+# target, apps silently start writing vectors of a different width into the same
+# collection and retrieval degrades without a single error.
+D_PTR="$(emb_dims embedding || echo x)"
+D_TGT="$(emb_dims embedding-google || echo y)"
+[ "$D_PTR" = "$D_TGT" ] \
+  && ok "alias 'embedding' resolves to its target ($D_PTR dims)" \
+  || bad "alias 'embedding' ($D_PTR) and embedding-google ($D_TGT) disagree — model_group_alias is stale"
 
 # Wildcard passthrough: reach a model that is not declared as its own group.
 WC="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
@@ -246,6 +266,129 @@ GCB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' -d "$GC" "$BASE/v
 echo "$GCB" | grep -qi 'blocked\|violat\|guardrail\|"error"' \
   && ok "CREDIT_CARD blocked" \
   || bad "credit card was NOT blocked — pii_entities_config CREDIT_CARD: BLOCK is not taking effect"
+
+say "observability: the telemetry chain must actually carry data (Phase 8)"
+# Every request above already produced spans. These assert they arrived, because
+# every alert rule in ops/prometheus/rules/litellm.yml reads metrics derived from
+# them — and a broken chain shows up as "no data", which fires nothing.
+PROM="${PROMETHEUS_URL:-http://localhost:9090}"
+OTELCOL="${OTEL_METRICS_URL:-http://localhost:8889}"
+TEMPO="${TEMPO_URL:-http://localhost:3200}"
+LOKI="${LOKI_URL:-http://localhost:3100}"
+
+# Span export is batched (5s in the collector, plus LiteLLM's own BatchSpanProcessor).
+sleep 8
+
+# 1. Spans reached the collector and became metrics. This is the free substitute
+#    for LiteLLM's enterprise /metrics endpoint; if it is empty, nothing else in
+#    this section can pass.
+SPANMETRICS="$(curl -fsS "$OTELCOL/metrics" 2>/dev/null || true)"
+if [ -z "$SPANMETRICS" ]; then
+  bad "otel-collector metrics endpoint unreachable at $OTELCOL — no gateway metrics at all"
+else
+  echo "$SPANMETRICS" | grep -q 'traces_span_metrics_calls_total{.*span_name="litellm_request"' \
+    && ok "spanmetrics present (traces_span_metrics_calls_total)" \
+    || bad "traces_span_metrics_calls_total NOT found — the alert rules and dashboard reference this exact name. Real names: $(echo "$SPANMETRICS" | grep -E '^[a-z]' | cut -d'{' -f1 | sort -u | tr '\n' ' ' | head -c 300)"
+  echo "$SPANMETRICS" | grep -q 'traces_span_metrics_duration_milliseconds_bucket' \
+    && ok "latency histogram present" \
+    || bad "traces_span_metrics_duration_milliseconds_bucket NOT found — the SlowResponses alert is blind"
+fi
+
+# 2. THE SCRUBBER. This asserts against TEMPO, not against the metrics endpoint.
+#    An earlier version of this check read /metrics, found nothing and reported
+#    "clean" while every prompt was sitting in Tempo: LiteLLM's raw_gen_ai_request
+#    span carries the payload as llm.<provider>.messages / .choices, and metric
+#    labels never carried it in the first place. Check the store, not the summary.
+#    "classify: hello" is the cache probe sent earlier in this run.
+TRACE_SEARCH="$(curl -fsS "$TEMPO/api/search?limit=20" 2>/dev/null || true)"
+if [ -z "$TRACE_SEARCH" ]; then
+  bad "tempo search returned nothing — cannot verify the prompt scrubber, and an unverified scrubber is not a scrubber"
+else
+  LEAK=0; CHECKED=0
+  for tid in $(echo "$TRACE_SEARCH" | grep -o '"traceID":"[a-f0-9]*"' | cut -d'"' -f4 | head -5); do
+    TR="$(curl -fsS "$TEMPO/api/traces/$tid" 2>/dev/null || true)"
+    [ -z "$TR" ] && continue
+    CHECKED=$((CHECKED+1))
+    # Attribute keys that mean the payload survived, plus the literal probe text.
+    echo "$TR" | grep -qiE '"llm\.[a-z_0-9]+\.(messages|choices)"|gen_ai\.prompt\.[0-9]+\.content|classify: hello|raw_gen_ai_request' && LEAK=1
+  done
+  if [ "$CHECKED" -eq 0 ]; then
+    bad "could not read any trace from tempo — scrubber unverified"
+  elif [ "$LEAK" -eq 1 ]; then
+    bad "PROMPT TEXT IS IN TEMPO ($CHECKED traces checked) — filter/raw_payload + attributes/scrub in ops/otel/collector.yaml are not taking effect"
+  else
+    ok "no prompt/completion payload in $CHECKED stored traces"
+  fi
+fi
+
+# 3. Prometheus is actually scraping the collector — the metrics existing and
+#    Prometheus having them are two different failures.
+PT="$(curl -fsS "$PROM/api/v1/query?query=up%7Bjob%3D%22otel-collector%22%7D" 2>/dev/null || true)"
+echo "$PT" | grep -q '"value"' && echo "$PT" | grep -q '"1"' \
+  && ok "prometheus is scraping otel-collector" \
+  || bad "prometheus has no up{job=\"otel-collector\"}==1 — check the scrape job in ops/prometheus/prometheus.yml"
+
+# 4. Alert rules loaded and are evaluating. A rule with health != "ok" is a rule
+#    that is not watching anything.
+RULES="$(curl -fsS "$PROM/api/v1/rules" 2>/dev/null || true)"
+if [ -z "$RULES" ]; then
+  bad "prometheus /api/v1/rules unreachable at $PROM"
+else
+  for r in SupportingServiceDown OtelCollectorDown GatewaySpanMetricsMissing HighFailureRate SlowResponses TraceExportFailing; do
+    echo "$RULES" | grep -q "\"$r\"" \
+      && ok "alert rule loaded: $r" \
+      || bad "alert rule MISSING: $r — check ops/prometheus/rules/litellm.yml parsed"
+  done
+  echo "$RULES" | grep -q '"health":"err"' \
+    && bad "at least one rule has health=err — curl $PROM/api/v1/rules to see which" \
+    || ok "no rule in error state"
+fi
+
+# 5. Spans reached Tempo. Asked of the collector rather than Tempo's search API:
+#    a non-zero sent count with zero failures is the unambiguous statement that
+#    the export leg works.
+SELF="$(curl -fsS "$PROM/api/v1/query?query=otelcol_exporter_sent_spans" 2>/dev/null || true)"
+echo "$SELF" | grep -q '"result":\[\]' && SENT_EMPTY=1 || SENT_EMPTY=0
+[ "$SENT_EMPTY" = "0" ] && [ -n "$SELF" ] \
+  && ok "collector reports spans exported to Tempo" \
+  || bad "otelcol_exporter_sent_spans has no data — spans are not reaching Tempo"
+
+# 6. Tempo answers. Its own readiness, not a trace lookup: trace ids are not
+#    returned to the client, so searching for a specific one is not possible here.
+curl -fsS "$TEMPO/ready" >/dev/null 2>&1 \
+  && ok "tempo ready" \
+  || bad "tempo not ready at $TEMPO — traces have nowhere to land"
+
+# 7. Loki has the gateway's own log lines. Proves Alloy is discovering containers
+#    and that the container label is what the dashboard and datasource expect.
+LQ="$(curl -fsS --get "$LOKI/loki/api/v1/query_range" \
+        --data-urlencode 'query={container="llm-gateway"}' \
+        --data-urlencode 'limit=1' 2>/dev/null || true)"
+if [ -z "$LQ" ]; then
+  bad "loki unreachable at $LOKI"
+elif echo "$LQ" | grep -q '"values":\['; then
+  ok "loki has logs labelled container=\"llm-gateway\""
+else
+  bad "loki returned no lines for container=\"llm-gateway\" — check alloy: docker compose logs alloy"
+fi
+
+say "edge: TLS reverse proxy (Phase 9)"
+# -k on purpose: the default cert comes from Caddy's own local CA. See the header
+# of ops/caddy/Caddyfile for how to trust it and drop the flag.
+EDGE="${EDGE_URL:-https://localhost:8443}"
+if curl -fsSk -o /dev/null "$EDGE/health/liveliness" 2>/dev/null; then
+  ok "caddy terminates TLS and reaches the gateway"
+  EC="$(curl -sk -o /dev/null -w '%{http_code}' -H "$AUTH" "$EDGE/v1/models")"
+  [ "$EC" = "200" ] && ok "authenticated API call through the edge (HTTP $EC)" \
+                    || bad "API through the edge returned HTTP $EC"
+  # The admin surface must NOT be proxied — a virtual key travelling over the
+  # edge must never be able to mint more keys.
+  UC="$(curl -sk -o /dev/null -w '%{http_code}' "$EDGE/ui")"
+  [ "$UC" = "403" ] && ok "admin UI blocked at the edge (HTTP 403)" \
+                    || bad "GET /ui through the edge returned $UC, expected 403 — the @admin matcher in the Caddyfile is not taking effect"
+else
+  bad "caddy unreachable at $EDGE — run: docker compose up -d caddy"
+fi
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -7,6 +7,9 @@
 *.sql           text eol=lf
 Dockerfile      text eol=lf
 .env.example    text eol=lf
+Caddyfile       text eol=lf
+*.alloy         text eol=lf
+*.json          text eol=lf
 
 # Everything else: normalize in the repo, let git pick the working-copy ending.
 *               text=auto
