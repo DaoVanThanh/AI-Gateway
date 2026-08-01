@@ -38,7 +38,12 @@ model_list:
 
   - model_name: supervisor
     litellm_params:
-      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
+      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
+      # picked by calling it through the gateway on 2026-08-01: chat 200 and
+      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
+      # tool_calls, which would silently break the supervisor alias).
+      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.2
       weight: 1
@@ -69,7 +74,12 @@ model_list:
   # ---------------- worker: nvidia (preferred) + openrouter ----------------
   - model_name: worker
     litellm_params:
-      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
+      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
+      # picked by calling it through the gateway on 2026-08-01: chat 200 and
+      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
+      # tool_calls, which would silently break the supervisor alias).
+      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.3
       weight: 3
@@ -96,7 +106,12 @@ model_list:
   # ---------------- router: nvidia (preferred) + openrouter (temp 0, max_tokens 512, cached) ----------------
   - model_name: router
     litellm_params:
-      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
+      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
+      # picked by calling it through the gateway on 2026-08-01: chat 200 and
+      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
+      # tool_calls, which would silently break the supervisor alias).
+      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       max_tokens: 512
@@ -138,7 +153,12 @@ model_list:
 
   - model_name: summarizer
     litellm_params:
-      model: nvidia_nim/qwen/qwen3.5-122b-a10b   # was z-ai/glm-5.2 — DEGRADED on NIM 2026-07-07, swap back when healthy
+      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
+      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
+      # picked by calling it through the gateway on 2026-08-01: chat 200 and
+      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
+      # tool_calls, which would silently break the supervisor alias).
+      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       weight: 1
@@ -153,14 +173,17 @@ model_list:
   # Needed by app-side RAG (the app owns its vector store; the gateway just serves
   # the embedding call, so RAG traffic gets the same budget and spend tracking as
   # chat) and by semantic caching if that is ever switched on.
-  # VERIFY the model id and its dimension count against the NIM catalogue before
-  # relying on it; a semantic cache needs vector_size to match exactly:
+  # Verified against NIM on 2026-08-01: 2048 dimensions. If a semantic cache is
+  # ever enabled, qdrant_semantic_cache_vector_size MUST be 2048.
+  # Alternative that also works: nvidia/nv-embed-v1 at 4096 dims (twice the
+  # storage). nvidia/llama-3.2-nv-embedqa-1b-v1 is listed by NIM but errors.
+  # Re-check after any model change:
   #   curl -s localhost:4000/v1/embeddings -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
   #     -H 'Content-Type: application/json' -d '{"model":"embedding","input":"probe"}' \
   #     | python -c 'import json,sys; print(len(json.load(sys.stdin)["data"][0]["embedding"]))'
   - model_name: embedding
     litellm_params:
-      model: nvidia_nim/nvidia/nv-embedqa-e5-v5
+      model: nvidia_nim/nvidia/nemotron-3-embed-1b
       api_key: os.environ/NVIDIA_NIM_API_KEY
       rpm: 20
       max_parallel_requests: 4
@@ -209,7 +232,7 @@ model_list:
 
   - model_name: fallback-probe-fb1
     litellm_params:
-      model: nvidia_nim/qwen/qwen3.5-122b-a10b
+      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       max_tokens: 16
@@ -257,7 +280,15 @@ router_settings:
   # it took the whole single-deployment group offline for 60s.
   allowed_fails: 4
   cooldown_time: 60
+  # Explicit per-group chains instead of default_fallbacks: ["worker"]. That
+  # default made the worker group fall back to ITSELF -- the 410 from the dead NIM
+  # model reported `Available Model Group Fallbacks=['worker']` and had nowhere to
+  # go. A self-loop is worse than no fallback: it looks configured.
   fallbacks:
+    - {"supervisor": ["worker"]}
+    - {"worker": ["supervisor"]}
+    - {"router": ["worker"]}
+    - {"summarizer": ["worker"]}
     - {"fallback-probe": ["fallback-probe-fb1"]}   # smoke.sh fallback assertion
   # Prompt too long for the chosen deployment -> retry on a group that allows more
   # output room, instead of returning the provider's context error to the client.
@@ -269,9 +300,8 @@ router_settings:
     - {"supervisor": ["worker"]}
     - {"router": ["worker"]}
     - {"summarizer": ["worker"]}
-  # Last resort for any group with no explicit chain: every deployment of the
-  # group is failing or cooling down.
-  default_fallbacks: ["worker"]
+  # No default_fallbacks: with every group listed explicitly above, a catch-all
+  # can only ever point a group at itself (see the note on fallbacks).
 
 litellm_settings:
   set_verbose: False         # required off in production
@@ -288,9 +318,18 @@ litellm_settings:
     # is a large saving when the app re-indexes a RAG corpus over the same chunks.
     supported_call_types: ["acompletion", "completion", "aembedding", "embedding"]
   # gateway_hooks.GatewayPolicyHook: cache only allow-listed aliases at temperature 0
-  # "prometheus" exposes /metrics. It IS available in the open-source build --
-  # README used to claim otherwise. Scraped by ops/prometheus/prometheus.yml.
-  callbacks: [gateway_hooks.proxy_handler_instance, "prometheus"]
+  # NO "prometheus" here. It is ENTERPRISE-gated on this pinned version -- the
+  # proxy logs this on every boot and serves no metrics:
+  #   "Prometheus metrics are only available for premium users. You must be a
+  #    LiteLLM Enterprise user to use this feature."
+  # (The docs on main show it as open-source, so the gating changed at some
+  # release. Do not re-add it from documentation alone; check the boot log.)
+  # Free substitutes, in order of preference:
+  #   1. LiteLLM_SpendLogs in Postgres -- one row per request with latency,
+  #      tokens, spend, cache_hit. Already a Grafana datasource.
+  #   2. "otel" callback -> OTel Collector -> Prometheus/Tempo/Datadog (Phase 8).
+  #   3. Set LITELLM_LICENSE and re-add "prometheus".
+  callbacks: [gateway_hooks.proxy_handler_instance]
   # LangSmith observability (LANGSMITH_API_KEY + LANGSMITH_PROJECT from env)
   success_callback: ["langsmith"]
   failure_callback: ["langsmith"]

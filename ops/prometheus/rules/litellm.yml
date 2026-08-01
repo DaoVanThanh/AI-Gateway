@@ -17,17 +17,13 @@
 groups:
   - name: gateway-availability
     rules:
-      - alert: LiteLLMDown
-        expr: up{job="litellm"} == 0
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "LiteLLM gateway is not scrapeable"
-          description: >-
-            Prometheus cannot reach {{ $labels.instance }}. Either the container
-            is down or /metrics is rejecting the bearer token (LiteLLM requires
-            auth on /metrics from v1.85.0 — check ops/prometheus/litellm_key).
+      # NOTE: there is deliberately no LiteLLMDown alert. /metrics is an
+      # enterprise feature on the pinned version, so the litellm scrape job is
+      # commented out in prometheus.yml and up{job="litellm"} does not exist. An
+      # alert on a missing series is silent forever — worse than no alert.
+      # Gateway liveness today: the docker healthcheck (restart: unless-stopped)
+      # plus a gap in LiteLLM_SpendLogs, which the Grafana ledger datasource can
+      # alert on. Re-add a real one with LITELLM_LICENSE, or after Phase 8's OTel.
 
       - alert: SupportingServiceDown
         expr: up{job=~"postgres|redis"} == 0
@@ -35,7 +31,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: "{{ $labels.job }} exporter is down"
+          summary: "{{ $labels.job }} exporter is down (currently the only live alert)"
           description: >-
             Redis down does not stop the gateway, it stops shared rate limiting:
             each replica then counts rpm alone and they jointly exceed the

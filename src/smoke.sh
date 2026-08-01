@@ -73,8 +73,11 @@ MSG="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: appl
 EMB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"model":"embedding","input":"smoke probe"}' "$BASE/v1/embeddings")"
 if echo "$EMB" | grep -q '"embedding"'; then
-  DIM="$(echo "$EMB" | tr ',' '\n' | grep -c '^\s*-\?[0-9]')"
-  ok "/v1/embeddings works (~${DIM} dimensions — must match qdrant vector_size if semantic cache is enabled)"
+  # Count the floats between [ and ] of the first embedding. Commas separate them,
+  # so the count is separators + 1 — an earlier version reported 2047 for 2048.
+  DIM="$(echo "$EMB" | sed 's/.*"embedding": *\[//; s/\].*//' | tr -cd ',' | wc -c)"
+  DIM=$((DIM + 1))
+  ok "/v1/embeddings works — ${DIM} dimensions (qdrant_semantic_cache_vector_size must equal this)"
 else
   bad "/v1/embeddings failed: $(echo "$EMB" | head -c 200) — verify the NIM model id in config.yaml"
 fi
@@ -83,24 +86,31 @@ fi
 WC="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"model":"openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}' \
   "$BASE/v1/chat/completions")"
-[ "$WC" = "200" ] && ok "wildcard group openrouter/* reaches an undeclared model" \
-  || bad "wildcard passthrough returned HTTP $WC"
+# 429 counts as a pass: a provider rate-limit reply proves the wildcard group
+# resolved and the request reached upstream, which is what is being tested. The
+# free model shares its quota with the alias groups this suite has just hammered.
+# 400/404 would mean the wildcard route itself is broken.
+case "$WC" in
+  200) ok "wildcard group openrouter/* reaches an undeclared model" ;;
+  429) ok "wildcard route resolved (HTTP 429 from the provider — free-tier quota, not a config fault)" ;;
+  *)   bad "wildcard passthrough returned HTTP $WC — the openrouter/* group is not resolving" ;;
+esac
 
-say "load balancing: one alias must be served by >1 deployment"
-# The proof that a group actually holds several deployments. Before Phase 2 every
-# group held one, so routing_strategy had nothing to balance and this would fail.
-LB_IDS=""
-for i in 1 2 3 4 5 6; do
-  req "lb-$i" '{"model":"worker","max_tokens":4,"messages":[{"role":"user","content":"hi"}]}'
-  LB_IDS="${LB_IDS}$(grep -i '^x-litellm-model-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')
-"
+say "load balancing: each alias group must hold >1 deployment"
+# Structural, not statistical. An earlier version fired six requests and demanded
+# two distinct x-litellm-model-id values; it failed while the config was correct.
+# usage-based-routing-v2 picks the deployment with the most remaining rpm/tpm
+# headroom, and worker's are 15 rpm vs 2 rpm — six calls come nowhere near
+# exhausting 15, so concentrating on one is the DESIRED behaviour. Traffic only
+# spreads under enough load to consume the headroom, which a smoke test must not
+# generate against free-tier quotas.
+MI_LB="$(curl -fsS -H "$AUTH" "$BASE/model/info")" || die "/model/info"
+for a in "${ALIASES[@]}"; do
+  N="$(printf '%s' "$MI_LB" | tr '{' '\n' | grep -c "\"model_name\": *\"$a\"" || true)"
+  [ "${N:-0}" -ge 2 ] \
+    && ok "$a has $N deployments (load balancing possible)" \
+    || bad "$a has $N deployment — routing_strategy has nothing to balance, and one cooldown takes the whole group offline"
 done
-LB_N="$(printf '%s' "$LB_IDS" | grep -c . || true)"
-LB_UNIQ="$(printf '%s' "$LB_IDS" | sort -u | grep -c . || true)"
-printf '   %s calls hit %s distinct deployment(s)\n' "$LB_N" "$LB_UNIQ"
-[ "${LB_UNIQ:-0}" -ge 2 ] \
-  && ok "worker load balanced across $LB_UNIQ deployments" \
-  || bad "worker served by only $LB_UNIQ deployment — weights favour one heavily, or the group really has one (check model_list)"
 
 say "fallback: forced by an unreachable primary (works on every version)"
 # The fallback-probe group's primary points at the discard port, so it always
@@ -136,8 +146,40 @@ if command -v jq >/dev/null 2>&1; then
   [ -z "${UNPRICED// /}" ] \
     && ok "every paid deployment declares per-token pricing" \
     || bad "no pricing on: ${UNPRICED}— spend stays \$0 so max_budget never triggers"
+elif command -v uv >/dev/null 2>&1; then
+  # Fallback so this guard is never silently skipped. A skipped guard reads like a
+  # pass, and this one protects against every budget limit being a no-op.
+  MINFO="$(curl -fsS -H "$AUTH" "$BASE/model/info")" || die "/model/info"
+  UNPRICED="$(printf '%s' "$MINFO" | uv run --quiet --no-project python -c '
+import json, re, sys
+FREE = re.compile(r":free|^nvidia_nim/|^openai/probe-")
+bad = set()
+for m in json.load(sys.stdin).get("data", []):
+    name = m.get("model_name") or ""
+    lp = m.get("litellm_params") or {}
+    mi = m.get("model_info") or {}
+    model = lp.get("model") or ""
+    # Only deployments declared in config.yaml. A wildcard group is expanded by
+    # LiteLLM into the whole provider catalogue, and those entries never carry
+    # explicit pricing -- they are priced from LiteLLM internal cost map instead.
+    if "/" in name or "*" in name:
+        continue
+    if FREE.search(model):
+        continue
+    # model_info holds the RESOLVED price: explicit config first, then LiteLLM
+    # built-in map. Reading only litellm_params reports well-known paid models as
+    # unpriced when their spend is in fact tracked correctly.
+    cost_in = mi.get("input_cost_per_token", lp.get("input_cost_per_token"))
+    cost_out = mi.get("output_cost_per_token", lp.get("output_cost_per_token"))
+    if not float(cost_in or 0) and not float(cost_out or 0):
+        bad.add(name or model)
+print(" ".join(sorted(bad)))
+')"
+  [ -z "${UNPRICED// /}" ] \
+    && ok "every paid deployment declares per-token pricing (checked via python)" \
+    || bad "no pricing on: ${UNPRICED}— spend stays \$0 so max_budget never triggers"
 else
-  printf '   WARN: jq not installed — pricing guard SKIPPED (install jq to enable it)\n'
+  bad "neither jq nor uv available — pricing guard could not run, and a skipped guard looks like a pass"
 fi
 
 say "cache: router twice (identical, temp 0) — 2nd should be cached"

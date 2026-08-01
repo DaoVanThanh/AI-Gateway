@@ -82,16 +82,30 @@ def _rows(reply, *keys: str) -> list:
     return []
 
 
-def available_groups(base: str, key: str, never_grant: set[str]) -> list[str]:
-    """Every callable model group, minus never_grant and wildcard entries.
+def is_business_alias(name: str) -> bool:
+    """True only for a bare alias like "worker" or "embedding".
 
-    A wildcard group ("openrouter/*") is a passthrough to a whole provider
-    catalogue; granting it to a team by accident would bypass the alias
-    indirection entirely, so it has to be listed by hand in teams.yaml.
+    /v1/models does not just list the declared groups: a wildcard group such as
+    openrouter/* is EXPANDED into that provider's whole catalogue, so the reply
+    contains concrete ids like openrouter/anthropic/claude-opus-4.5. Filtering on
+    a literal "*" was not enough -- it let 109 models through, most of them paid,
+    turning `aliases: ["*"]` into a grant of every model on OpenRouter.
+
+    Spend on those IS tracked: /model/info shows model_info.input_cost_per_token
+    resolved from LiteLLM's built-in cost map (5e-06 for claude-opus-4.5), so
+    max_budget still applies. This is an over-grant of access, not an uncapped
+    spend hole. It still matters -- least privilege, and a passthrough has no
+    load balancing or fallback -- so anything provider-prefixed must be granted
+    by hand in teams.yaml.
     """
+    return "/" not in name and "*" not in name
+
+
+def available_groups(base: str, key: str, never_grant: set[str]) -> list[str]:
+    """Bare alias groups that may be auto-granted, minus never_grant."""
     reply = call(base, key, "/v1/models")
     names = [m.get("id") for m in _rows(reply, "data") if isinstance(m, dict) and m.get("id")]
-    return sorted(n for n in names if n not in never_grant and "*" not in n)
+    return sorted(n for n in names if n not in never_grant and is_business_alias(n))
 
 
 def resolve_models(spec_aliases, catalogue: list[str], never_grant: set[str]) -> tuple[list[str], list[str]]:
@@ -104,7 +118,14 @@ def resolve_models(spec_aliases, catalogue: list[str], never_grant: set[str]) ->
         if alias in never_grant:
             blocked.append(alias)
             continue
-        if alias not in catalogue and "*" not in alias:
+        if not is_business_alias(alias):
+            # Explicit provider-prefixed grant. Allowed, but say so out loud: these
+            # bypass the alias indirection and have no pricing attached.
+            warnings.append(
+                f"{alias!r} is a provider-prefixed passthrough — no load balancing and "
+                f"no fallback. Spend is still tracked from LiteLLM's built-in cost map."
+            )
+        elif alias not in catalogue:
             warnings.append(f"alias {alias!r} is not exposed by the gateway — typo, or config.yaml not reloaded?")
         models.append(alias)
     if blocked:

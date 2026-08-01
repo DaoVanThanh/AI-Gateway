@@ -11,17 +11,28 @@ alerting:
         - targets: ["alertmanager:9093"]
 
 scrape_configs:
-  - job_name: litellm
-    metrics_path: /metrics
-    # LiteLLM requires an API key on /metrics from v1.85.0 onwards. Sending the
-    # header earlier is harmless, so it is configured unconditionally.
-    # The file is gitignored — create it before first start:
-    #   grep '^LITELLM_MASTER_KEY=' .env | cut -d= -f2- > ops/prometheus/litellm_key
-    authorization:
-      type: Bearer
-      credentials_file: /etc/prometheus/litellm_key
-    static_configs:
-      - targets: ["litellm:4000"]
+  # DISABLED on purpose. /metrics is an ENTERPRISE feature on the pinned LiteLLM
+  # (v1.77.7) — the proxy logs "Prometheus metrics are only available for premium
+  # users" on every boot and serves nothing. Scraping it would leave this target
+  # permanently down and fire a false LiteLLMDown alert forever, which is exactly
+  # how people learn to ignore alerts.
+  #
+  # Gateway-level observability comes from, in order of preference:
+  #   - the Postgres ledger datasource in Grafana (LiteLLM_SpendLogs: one row per
+  #     request with latency, tokens, spend, cache_hit) — exact, and free
+  #   - the docker healthcheck on the litellm container
+  #   - the "otel" callback once Phase 8 lands
+  #
+  # To enable: set LITELLM_LICENSE, re-add "prometheus" to
+  # litellm_settings.callbacks, create ops/prometheus/litellm_key, confirm
+  # /metrics actually returns data, THEN uncomment this job.
+  # - job_name: litellm
+  #   metrics_path: /metrics
+  #   authorization:                 # required from v1.85.0
+  #     type: Bearer
+  #     credentials_file: /etc/prometheus/litellm_key
+  #   static_configs:
+  #     - targets: ["litellm:4000"]
 
   - job_name: prometheus
     static_configs:

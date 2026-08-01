@@ -21,11 +21,45 @@
 # regardless — but PERSON detection on Vietnamese names stays weak until a
 # Vietnamese NLP model is added. Do not assume names are masked.
 
+# This file REPLACES Presidio's whole recognizer registry, it does not extend it.
+# A first version listed only the three custom recognizers: the worker crashed with
+# "argument of type 'NoneType' is not iterable" (supported_languages was absent),
+# and had it booted, every built-in recognizer would have been gone. So the
+# built-ins we depend on are re-declared below as `type: predefined`.
+supported_languages:
+  - en
+global_regex_flags: 26            # re.IGNORECASE | re.MULTILINE | re.DOTALL, as upstream
+# Only supported_languages, global_regex_flags and recognizers are accepted here.
+# The schema is a pydantic model with extra="forbid", so any additional key fails
+# the whole registry with a generic "Invalid recognizer registry configuration".
+# To see the real reason, run the loader inside the container:
+#   docker exec presidio-analyzer python -c "from presidio_analyzer.recognizer_registry \
+#     import RecognizerRegistryProvider as P; P(conf_file='/etc/presidio/vn_recognizers.yaml')"
+
 recognizers:
+  # --- built-ins, re-declared because this file replaces the registry ---
+  # These back the entities in pii_entities_config (src/config.yaml). Drop one
+  # here and that entity silently stops being detected. Names and the minimal
+  # name+type form were copied from the image's own
+  # /app/presidio_analyzer/conf/default_recognizers.yaml — do not invent them.
+  - name: EmailRecognizer          # EMAIL_ADDRESS
+    type: predefined
+  - name: PhoneRecognizer          # PHONE_NUMBER
+    type: predefined
+  - name: CreditCardRecognizer     # CREDIT_CARD (BLOCK)
+    type: predefined
+  - name: IbanRecognizer           # IBAN_CODE (BLOCK)
+    type: predefined
+  # PERSON deliberately absent: SpacyRecognizer is NOT a listed predefined
+  # recognizer. The registry adds the NLP-engine recognizer itself. Declaring it
+  # here is what produced "Invalid recognizer registry configuration".
+
+  # --- Vietnam-specific ---
   # Căn cước công dân — 12 digits since 2021. \b\d{12}\b alone also matches any
   # other 12-digit number, hence the low base score plus context words: Presidio
   # raises the score when one of those appears nearby.
   - name: "VN_CCCD_Recognizer"
+    type: custom
     supported_entity: "VN_CCCD"
     supported_language: "en"
     patterns:
@@ -49,6 +83,7 @@ recognizers:
   # and 8 digits. Kept separate from Presidio's PHONE_NUMBER, which misses the
   # +84 form often enough to matter.
   - name: "VN_Phone_Recognizer"
+    type: custom
     supported_entity: "VN_PHONE"
     supported_language: "en"
     patterns:
@@ -70,6 +105,7 @@ recognizers:
   # Mã số thuế: 10 digits, optionally -NNN for a branch. Low base score because
   # a bare 10-digit run is common; context carries this one.
   - name: "VN_TaxID_Recognizer"
+    type: custom
     supported_entity: "VN_MST"
     supported_language: "en"
     patterns:
