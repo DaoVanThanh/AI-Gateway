@@ -1,4 +1,5 @@
-# LiteLLM Proxy config — translated from the legacy gateway (legacy/src/config/gateway.yaml)
+# LiteLLM Proxy config — translated from the legacy gateway, whose tree was removed on 2026-10-24
+# and lives in git history (legacy/src/config/gateway.yaml before that commit).
 #
 # Alias topology (changed from the legacy strict-chain layout):
 #   - every alias group holds ALL providers that can serve it, as separate
@@ -9,9 +10,8 @@
 #     default_fallbacks / context_window_fallbacks / content_policy_fallbacks.
 #     Consequence: a team's `models` allowlist no longer needs -fb* entries.
 # RPM/concurrency: per-provider budgets are UNCHANGED, only regrouped
-#   openrouter 15 rpm / 4 conc  -> supervisor 7/1 + worker 2/1 + router 3/1 + summarizer 3/1
-#   nvidia     40 rpm / 8 conc  -> supervisor 10/2 + worker 15/3 + router 10/2 + summarizer 5/1
-#                                 (+2 rpm for fallback-probe-fb1, see its comment)
+#   those budgets belonged to the supervisor/worker/router/summarizer groups, removed
+#   2026-10-24; only fallback-probe-fb1 still draws on the nvidia budget (+2 rpm)
 #   vertex: DISABLED (no Google account yet) — add as a third deployment per group
 # Phases (see README.md): sections marked "Phase 5"/"Phase 6" stay commented until enabled.
 
@@ -64,6 +64,11 @@ model_list:
   # reservation per attempt and cannot reconcile a call it never asked for. Prices sit in model_info, not in
   # litellm_params, because a price in litellm_params is re-registered without its rates by a /v1/completions call
   # and every later /v1/responses on that deployment then bills zero (the xfail in tests/test_acceptance_endpoints.py).
+  # DO NOT give these a fallback, and do not make them cacheable. The client settles at table price for exactly one
+  # upstream call and fails closed unless x-gateway-attempts is exactly "1": a fallback can land on another
+  # deployment, provider or region, which is a consent breach on their side, and a cached answer would settle a
+  # charge for zero calls. Either change breaks a caller that is behaving correctly, so it is a design change on
+  # both sides rather than an edit here (agreed with the RAG session, 2026-10-24).
   - model_name: chat.fast
     litellm_params:
       model: anthropic/claude-haiku-5-5
@@ -131,42 +136,13 @@ model_list:
       cache_read_input_token_cost: 0.000000075
       max_input_tokens: 1048576
       max_output_tokens: 65536
-  # ---------------- supervisor: openrouter (preferred) + nvidia ----------------
   # Two deployments under ONE model_name is what produces load balancing. The old
   # layout put the second provider in a separate supervisor-fb1 group, so every
   # group held exactly one deployment and no routing_strategy could balance
   # anything. `weight` biases traffic; num_retries then retries on the OTHER
   # deployment, which is the cross-provider failover the -fb1 group used to give.
   # Per-provider rpm budget is unchanged (openrouter 15, nvidia 40).
-  - model_name: supervisor
-    litellm_params:
-      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
-      api_key: os.environ/OPENROUTER_API_KEY
-      temperature: 0.2
-      weight: 3                # preferred provider for this alias
-      rpm: 7
-      max_parallel_requests: 1
-      timeout: 45              # legacy connect/request budget; request_timeout 120 is too coarse
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
 
-  - model_name: supervisor
-    litellm_params:
-      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
-      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
-      api_key: os.environ/NVIDIA_NIM_API_KEY
-      temperature: 0.2
-      weight: 1
-      rpm: 10
-      max_parallel_requests: 2
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  # vertex disabled — when Google/Vertex is set up, add it as a THIRD deployment
-  # of this same group (not a -fb2 group):
   # - model_name: supervisor
   #   litellm_params:
   #     model: vertex_ai/gemini-3-flash-preview
@@ -181,92 +157,6 @@ model_list:
   #     stream_timeout: 30
   #     input_cost_per_token: 0.0000001
   #     output_cost_per_token: 0.0000004
-
-  # ---------------- worker: nvidia (preferred) + openrouter ----------------
-  - model_name: worker
-    litellm_params:
-      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
-      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
-      api_key: os.environ/NVIDIA_NIM_API_KEY
-      temperature: 0.3
-      weight: 3
-      rpm: 15
-      max_parallel_requests: 3
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  - model_name: worker
-    litellm_params:
-      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
-      api_key: os.environ/OPENROUTER_API_KEY
-      temperature: 0.3
-      weight: 1
-      rpm: 2
-      max_parallel_requests: 1
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  # ---------------- router: nvidia (preferred) + openrouter (temp 0, max_tokens 512, cached) ----------------
-  - model_name: router
-    litellm_params:
-      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
-      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
-      api_key: os.environ/NVIDIA_NIM_API_KEY
-      temperature: 0.0
-      max_tokens: 512
-      weight: 3
-      rpm: 10
-      max_parallel_requests: 2
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  - model_name: router
-    litellm_params:
-      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
-      api_key: os.environ/OPENROUTER_API_KEY
-      temperature: 0.0
-      max_tokens: 512
-      weight: 1
-      rpm: 3
-      max_parallel_requests: 1
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  # ---------------- summarizer: openrouter (preferred) + nvidia (temp 0) ----------------
-  - model_name: summarizer
-    litellm_params:
-      model: openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
-      api_key: os.environ/OPENROUTER_API_KEY
-      temperature: 0.0
-      weight: 3
-      rpm: 3
-      max_parallel_requests: 1
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  - model_name: summarizer
-    litellm_params:
-      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
-      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
-      api_key: os.environ/NVIDIA_NIM_API_KEY
-      temperature: 0.0
-      weight: 1
-      rpm: 5
-      max_parallel_requests: 1
-      timeout: 45
-      stream_timeout: 30
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
 
   # ---------------- embeddings ----------------
   # Needed by app-side RAG (the app owns its vector store; the gateway just serves
@@ -435,28 +325,17 @@ router_settings:
   # it took the whole single-deployment group offline for 60s.
   allowed_fails: 4
   cooldown_time: 60
-  # Explicit per-group chains instead of default_fallbacks: ["worker"]. That
-  # default made the worker group fall back to ITSELF -- the 410 from the dead NIM
-  # model reported `Available Model Group Fallbacks=['worker']` and had nowhere to
-  # go. A self-loop is worse than no fallback: it looks configured.
+  # Only the probe has a chain now. The supervisor/worker/router/summarizer groups
+  # were removed on 2026-10-24 -- nothing had called them since 2026-08-01, and the
+  # free tiers behind them had stopped working anyway: NVIDIA answers 404 because the
+  # account has no entitlement to invoke any of its models, and the OpenRouter free
+  # quota is 50 requests a day. They also made the three surviving chains pass through
+  # a dead alias before reaching a paid one. The context-window and content-policy
+  # lists held only those groups, so they are gone rather than left empty.
   # Gateway adapter executes these finite lists through native auth/quotas on
   # every attempt. Explicit claude/gemini aliases have no cross-provider list.
   fallbacks:
-    - {supervisor: [worker, sonnet]}
-    - {worker: [sonnet]}
-    - {router: [worker, sonnet]}
-    - {summarizer: [worker, sonnet]}
     - {fallback-probe: [fallback-probe-fb1]}
-  context_window_fallbacks:
-    - {supervisor: [worker, sonnet]}
-    - {worker: [sonnet]}
-    - {router: [worker, sonnet]}
-    - {summarizer: [worker, sonnet]}
-  content_policy_fallbacks:
-    - {supervisor: [worker, sonnet]}
-    - {worker: [sonnet]}
-    - {router: [worker, sonnet]}
-    - {summarizer: [worker, sonnet]}
 
 litellm_settings:
   set_verbose: False         # required off in production

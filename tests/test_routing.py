@@ -109,7 +109,8 @@ def test_routed_stream_failure_never_sends_second_response_or_retries(monkeypatc
     from gateway_hooks import client_request_context
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
-    # Routes are declared, not inherited from a default: an undeclared graph is empty.
+    # Routes are declared, not inherited from a default: an undeclared graph is empty.
+
     router = SimpleNamespace(model_names=["worker", "gemini"], fallbacks=[{"worker": ["gemini"]}], model_list=[
         {"model_name": a, "litellm_params": {"model": "openai/" + a}} for a in ("worker", "gemini")])
     async def auth(*args, **kwargs): return UserAPIKeyAuth()
@@ -148,7 +149,9 @@ def test_fallback_configuration_matches_finite_adapter_and_has_no_cycle():
     settings = yaml.safe_load((Path(__file__).resolve().parents[1] / "src/config.yaml").read_text(encoding="utf-8"))["router_settings"]
     graph = {k:v for rule in settings["fallbacks"] for k,v in rule.items()}
     assert fallback_map(settings["fallbacks"]) == graph
-    assert graph["worker"] == ["sonnet"] and graph["supervisor"] == ["worker", "sonnet"]
+    # The supervisor/worker/router/summarizer chains went with those groups on 2026-10-24; the probe is what is left,
+    # and it is the one chain that must keep working, since smoke.sh proves fallback through it.
+    assert graph["fallback-probe"] == ["fallback-probe-fb1"]
     assert not {"claude", "gemini", "sonnet"}.intersection(graph) and settings["num_retries"] == 0
     def visit(node, ancestors):
         assert node not in ancestors
@@ -276,7 +279,8 @@ class NativeQuota:
         self.limiter = proxy.get_proxy_hook("parallel_request_limiter")
 
         router = Router(model_list=[{"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "fake"}}
-                                    for name in (alias, "sonnet")],
+                                    for name in (alias, "sonnet")],
+
                         fallbacks=[{"worker": ["sonnet"]}])
         async def auth(*args, **kwargs): return self.key()
         async def pre(*args, **kwargs): return args[1]

@@ -81,6 +81,8 @@ def semantic_candidate(data):
 # Aliases that are never cached, whatever a team's cache_mode says. The chat aliases carry tenant document text in
 # the prompt and their client's policy forbids caching chat at all. A cached answer also costs the attempt count its
 # meaning: nothing went upstream, so "one attempt" would be a charge the caller cannot find.
+# Removing an alias from this set is a change to a caller's consent model, not a performance tweak: their client
+# fails closed on any attempt count other than "1", so a cache hit would turn a correct answer into a circuit trip.
 NEVER_CACHE = {"chat.fast", "chat.critic", "chat.strong"}
 
 

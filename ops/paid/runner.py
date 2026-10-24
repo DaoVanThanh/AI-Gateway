@@ -53,7 +53,6 @@ PLAN = [
     {"name": "claude-stream", "request": chat("claude", "Count from one to three.", stream=True,
                                               stream_options={"include_usage": True})},
     {"name": "gemini-tools", "request": chat("gemini", "What is the weather in Hanoi?", tools=[WEATHER], tool_choice="auto")},
-    {"name": "worker-free", "request": chat("worker", "Reply with the single word: ok")},
 ]
 
 
@@ -85,6 +84,13 @@ EXTRA_PLAN = [
     {"name": "sonnet-direct", "request": chat("sonnet", "Reply with the single word: ok"), "expect": "text"},
     {"name": "sonnet-stream", "request": chat("sonnet", "Count from one to three.", stream=True,
         stream_options={"include_usage": True})},
+] + [
+    # The three RAG aliases. The RAG side pins each one's response_model string in chat_aliases.json to
+    # detect a provider change under it, and only a real call reveals that string -- the staging mock
+    # answers with its own fixture model name, and /model/info reports what we configured, not what
+    # Anthropic returned. One trivial prompt each is the cheapest way to learn it.
+    {"name": f"{alias}-direct", "request": chat(alias, "Reply with the single word: ready"), "expect": "text"}
+    for alias in ("chat.fast", "chat.critic", "chat.strong")
 ]
 
 
@@ -368,6 +374,7 @@ class HttpGateway:
 
     def send(self, step):
         streaming = bool(step["request"].get("stream"))
+        response_model = None
         try:
             with self._open("/v1/chat/completions", json.dumps(step["request"]).encode()) as response:
                 headers, status, usage = response.headers, response.status, None
@@ -392,6 +399,10 @@ class HttpGateway:
                 else:
                     payload = json.loads(response.read())
                     usage = payload.get("usage")
+                    # What the provider called itself. The alias and the deployment string are both ours; this is the
+                    # only field in the exchange that moves when the model behind an alias does, which is why a client
+                    # pins it. Discarding it meant the one call that could reveal it told nobody.
+                    response_model = payload.get("model")
                     if step.get("expect"):
                         message = (payload.get("choices") or [{}])[0].get("message", {})
                         try:
@@ -415,6 +426,7 @@ class HttpGateway:
             return {"status": None, "usage": None, "error": type(exc).__name__}
         cost = headers.get("x-litellm-response-cost")
         return {"status": status, "usage": usage, "header_cost": float(cost) if cost not in (None, "") else None,
+                "response_model": response_model,
                 "attempts": headers.get("x-gateway-attempts"), "model": headers.get("x-gateway-selected-model"),
                 "requires_classifier": step["request"]["model"] == "auto",
                 "classifier_complete": headers.get("x-gateway-classifier-complete") == "true"}
@@ -492,9 +504,11 @@ def run_plan(ledger, config, steps, gateway, *, cap, settle, clock, out=print):
             raise
         ledger.finish(row, state, actual, {**res, "note": note, "attempts_seen": outcome.get("attempts"),
                                            "selected_model": outcome.get("model"), "status": outcome.get("status"),
+                                           "response_model": outcome.get("response_model"),
                                            "classifier_complete": outcome.get("classifier_complete")})
         out(f"{step['name']:<15} reserved {usd(res['units'])}  actual {usd(actual) if actual is not None else 'UNKNOWN (reservation kept)'}"
-            f"  attempts {outcome.get('attempts')}  selected {outcome.get('model')}")
+            f"  attempts {outcome.get('attempts')}  selected {outcome.get('model')}"
+            + (f"  response_model {outcome['response_model']}" if outcome.get("response_model") else ""))
         if state != "done":
             out(f"HALTED at {step['name']}: {note}. Reservation stays counted until reconciled.")
             return EXIT["unresolved"]

@@ -1,9 +1,0 @@
-[project]
-name = "llm-gateway"
-version = "0.1.0"
-description = "Standalone OpenAI-compatible LLM gateway with fallback, cost tracking, cache, and rate limits"
-requires-python = ">=3.11"
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-q"

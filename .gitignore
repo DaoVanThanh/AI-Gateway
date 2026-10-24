@@ -25,3 +25,8 @@ __pycache__/
 
 # generated per rehearsal run from ops/staging/config.yaml
 ops/rollout/drill.config.yaml
+
+# Backups of the env file are copies of every production secret; .env alone being
+# ignored is not enough if someone leaves a .bak beside it.
+*.bak
+*.local-backup

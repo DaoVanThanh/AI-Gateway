@@ -104,10 +104,10 @@ def test_optional_sonnet_smokes_need_only_anthropic_and_reserve_its_full_output(
 
 def test_missing_credentials_block_only_the_steps_that_need_them(tmp_path, capsys):
     env = tmp_path / "partial.env"
-    env.write_text("CLAUDE_API_KEY=" + SECRETS["CLAUDE_API_KEY"] + "\nGOOGLE_API_KEY=" + SECRETS["GOOGLE_API_KEY"] + "\n", encoding="utf-8")
-    assert go(tmp_path, str(env), cmd="check") == runner.EXIT["usage"]  # worker-free needs NVIDIA and OpenRouter
-    assert "credential NVIDIA_NIM_API_KEY: MISSING" in capsys.readouterr().out
-    assert go(tmp_path, str(env), "--steps", "claude-direct,gemini-direct,claude-stream", cmd="check") == 0
+    env.write_text("CLAUDE_API_KEY=" + SECRETS["CLAUDE_API_KEY"] + "\n", encoding="utf-8")
+    assert go(tmp_path, str(env), cmd="check") == runner.EXIT["usage"]  # the gemini steps need a Google key
+    assert "credential GEMINI_API_KEY: MISSING" in capsys.readouterr().out
+    assert go(tmp_path, str(env), "--steps", "claude-direct,claude-stream", cmd="check") == 0
 
 
 def test_unreadable_env_file_is_a_clean_usage_error(tmp_path, capsys):
@@ -160,9 +160,9 @@ def test_reservation_covers_every_attempt_and_provider_maximum_output():
     tiny = {**STEPS["claude-direct"]["request"], "max_tokens": 1}
     direct = runner.reservation(CONFIG, tiny)
     assert direct["attempts"] == 1 and direct["classifier"] == 0 and direct["units"] >= claude_floor
-    worker = runner.reservation(CONFIG, STEPS["worker-free"]["request"])
-    assert worker["attempts"] == 3 and worker["units"] >= sonnet_floor, "free aliases still fall back to paid Sonnet"
-    assert (worker["free_first"], direct["free_first"]) == (True, False)
+    # Until 2026-10-24 this also checked that a free alias reserves enough for its paid Sonnet fallback.
+    # No alias is free-first any more: supervisor/worker/router/summarizer were the only ones.
+    assert direct["free_first"] is False
     assert all(runner.reservation(CONFIG, s["request"])["units"] > 0 for s in runner.PLAN)
 
 
@@ -664,7 +664,7 @@ def test_staged_runner_reconciles_against_native_spend_rows(tmp_path):
     from uuid import uuid4
 
     import httpx
-    names = ["claude-direct", "gemini-direct", "claude-stream", "worker-free"]
+    names = ["claude-direct", "gemini-direct", "claude-stream"]
     steps = []
     for name in names:  # unique text per run: no exact-cache hit may mask a charge
         request = copy.deepcopy(STEPS[name]["request"])
@@ -676,10 +676,10 @@ def test_staged_runner_reconciles_against_native_spend_rows(tmp_path):
             reply = client.post(path, headers={"Authorization": "Bearer " + STAGE_MASTER}, json=body)
             assert reply.status_code == 200, reply.text
             return reply.json()
-        team = admin("/team/new", {"team_alias": "paid-runner-" + uuid4().hex[:10], "models": ["claude", "gemini", "worker"],
+        team = admin("/team/new", {"team_alias": "paid-runner-" + uuid4().hex[:10], "models": ["claude", "gemini"],
                                    "metadata": {"guardrail_policy": "standard", "cache_mode": "exact"}})["team_id"]
         try:
-            key = admin("/key/generate", {"team_id": team, "max_budget": 5, "models": ["claude", "gemini", "worker"]})["key"]
+            key = admin("/key/generate", {"team_id": team, "max_budget": 5, "models": ["claude", "gemini"]})["key"]
             gateway = runner.HttpGateway(STAGE, key, timeout=60)
             assert gateway.key_budget() == 5
             book = runner.Ledger(tmp_path / "staged.sqlite3")
@@ -692,7 +692,7 @@ def test_staged_runner_reconciles_against_native_spend_rows(tmp_path):
             actual = {r[2]: r[5] for r in rows}
             assert abs(native_rows - native_key) < Decimal("1e-9")
             assert abs(sum(actual.values()) - runner.nano(native_key)) <= len(names), "runner actuals must equal native spend"
-            assert actual["worker-free"] == 0 and all(actual[n] > 0 for n in names[:3])
+            assert all(actual[n] > 0 for n in names)
             # Every native row is accounted for by exactly one step.
             total_rows = int(stage_sql(f'SELECT COUNT(*) FROM "LiteLLM_SpendLogs" WHERE api_key=\'{token}\''))
             assert total_rows == len(names)

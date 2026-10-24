@@ -97,38 +97,6 @@ def test_bootstrap_second_run_does_not_duplicate_key_on_page_two(tmp_path, monke
     assert created == [], "Existing page-two key was generated again"
 
 
-@pytest.mark.usefixtures("native_litellm")
-def test_worker_content_policy_refusal_reaches_alternative_deployment():
-    from litellm import ContentPolicyViolationError, ModelResponse, Router
-    router_config = config()["router_settings"]
-    groups = {"worker"}
-    for rule in router_config["content_policy_fallbacks"]:
-        groups.update(rule)
-        for alternatives in rule.values():
-            groups.update(alternatives)
-    router = Router(model_list=[
-        {"model_name": group, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "staging-fake"}}
-        for group in groups
-    ], content_policy_fallbacks=router_config["content_policy_fallbacks"], num_retries=0)
-    attempts = []
-
-    async def provider(model, **kwargs):
-        attempts.append(model)
-        if model == "worker":
-            raise ContentPolicyViolationError(message="fixture provider refusal", model=model, llm_provider="openai")
-        return ModelResponse(choices=[{"message": {"role": "assistant", "content": "fallback accepted"}}])
-
-    # Only the external provider boundary is a fixture; native retries/fallbacks execute.
-    try:
-        response = asyncio.run(router.async_function_with_fallbacks(
-            model="worker", messages=[{"role": "user", "content": "ordinary safe request"}],
-            original_function=provider, metadata={},
-        ))
-    except ContentPolicyViolationError as exc:
-        raise AssertionError("worker refusal had no configured content-policy fallback") from exc
-    assert response.choices[0].message.content == "fallback accepted"
-    assert attempts[0] == "worker" and len(attempts) == 2 and attempts[1] != "worker"
-
 
 @pytest.mark.usefixtures("native_litellm")
 def test_embed_default_is_cacheable_without_changing_vectors():
