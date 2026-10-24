@@ -10,8 +10,7 @@
 #     default_fallbacks / context_window_fallbacks / content_policy_fallbacks.
 #     Consequence: a team's `models` allowlist no longer needs -fb* entries.
 # RPM/concurrency: per-provider budgets are UNCHANGED, only regrouped
-#   those budgets belonged to the supervisor/worker/router/summarizer groups, removed
-#   2026-10-24; only fallback-probe-fb1 still draws on the nvidia budget (+2 rpm)
+#   those budgets belonged to groups removed on 2026-10-24; nothing draws on them now
 #   vertex: DISABLED (no Google account yet) — add as a third deployment per group
 # Phases (see README.md): sections marked "Phase 5"/"Phase 6" stay commented until enabled.
 
@@ -86,6 +85,9 @@ model_list:
       cache_creation_input_token_cost: 0.000000125
       cache_creation_input_token_cost_above_1hr: 0.0000002
       cache_read_input_token_cost: 0.00000001
+      cache_creation_input_token_cost_above_100k_tokens: 0.000000625
+      cache_creation_input_token_cost_above_1hr_above_100k_tokens: 0.000001
+      cache_read_input_token_cost_above_100k_tokens: 0.00000005
       max_input_tokens: 1000000
       max_output_tokens: 128000
   - model_name: chat.critic
@@ -105,6 +107,9 @@ model_list:
       cache_creation_input_token_cost: 0.000000125
       cache_creation_input_token_cost_above_1hr: 0.0000002
       cache_read_input_token_cost: 0.00000001
+      cache_creation_input_token_cost_above_100k_tokens: 0.000000625
+      cache_creation_input_token_cost_above_1hr_above_100k_tokens: 0.000001
+      cache_read_input_token_cost_above_100k_tokens: 0.00000005
       max_input_tokens: 1000000
       max_output_tokens: 128000
   - model_name: chat.strong
@@ -124,6 +129,11 @@ model_list:
       cache_read_input_token_cost: 0.0000001
       max_input_tokens: 1000000
       max_output_tokens: 128000
+  # ---- Google, commented out 2026-10-24 ----
+  # No GOOGLE_API_KEY or GEMINI_API_KEY is set on this deployment and the gateway runs on Anthropic, so these
+  # two groups resolved to nothing and every check against them reported a provider that is simply not here.
+  # Uncomment both, and the model_group_alias below, when a key exists; nothing else has to change. The paid
+  # runner's gemini steps and the cross-provider credential test went with them, and come back the same way.
   - model_name: gemini
     litellm_params:
       model: gemini/gemini-3.8-flash
@@ -181,27 +191,27 @@ model_list:
   #   nemotron-3-embed-1b    2048
   #   nv-embed-v1            4096
   #   text-embedding-004     GONE - Google returns 404
-  - model_name: embedding-google
-    litellm_params:
-      model: gemini/gemini-embedding-001
-      api_key: os.environ/GEMINI_API_KEY
-      # Matryoshka truncation: 1536 keeps most of the quality at half the storage
-      # of 3072. VERIFY it survives the gateway -- drop_params: true silently
-      # discards this if LiteLLM does not map it to Google's outputDimensionality,
-      # and you would get 3072-wide vectors without being told. smoke.sh asserts it.
-      dimensions: 1536
-      rpm: 20
-      max_parallel_requests: 4
-      timeout: 30
-      # NO explicit pricing here, deliberately. gemini-embedding-001 is a PAID
-      # model — LiteLLM's own cost map carries input_cost_per_token 1.5e-07.
-      # Writing 0.0 overrides that, embedding spend records as $0, and any budget
-      # covering embeddings silently never fires. That is exactly the D1 defect
-      # the pricing guard in src/smoke.sh exists to catch, and it caught it: the
-      # zeros arrived as a copy-paste when Google embeddings were added.
-      # Omitting the keys lets the cost map price it. Verify:
-      #   curl -s $BASE/model/info -H "Authorization: Bearer $KEY" \
-      #     | jq '.data[] | select(.model_name=="embedding-google") | .model_info.input_cost_per_token'
+  # - model_name: embedding-google
+  #   litellm_params:
+  #     model: gemini/gemini-embedding-001
+  #     api_key: os.environ/GEMINI_API_KEY
+  #     # Matryoshka truncation: 1536 keeps most of the quality at half the storage
+  #     # of 3072. VERIFY it survives the gateway -- drop_params: true silently
+  #     # discards this if LiteLLM does not map it to Google's outputDimensionality,
+  #     # and you would get 3072-wide vectors without being told. smoke.sh asserts it.
+  #     dimensions: 1536
+  #     rpm: 20
+  #     max_parallel_requests: 4
+  #     timeout: 30
+  #     # NO explicit pricing here, deliberately. gemini-embedding-001 is a PAID
+  #     # model — LiteLLM's own cost map carries input_cost_per_token 1.5e-07.
+  #     # Writing 0.0 overrides that, embedding spend records as $0, and any budget
+  #     # covering embeddings silently never fires. That is exactly the D1 defect
+  #     # the pricing guard in src/smoke.sh exists to catch, and it caught it: the
+  #     # zeros arrived as a copy-paste when Google embeddings were added.
+  #     # Omitting the keys lets the cost map price it. Verify:
+  #     #   curl -s $BASE/model/info -H "Authorization: Bearer $KEY" \
+  #     #     | jq '.data[] | select(.model_name=="embedding-google") | .model_info.input_cost_per_token'
 
   - model_name: embedding-nvidia
     litellm_params:
@@ -249,36 +259,6 @@ model_list:
       model: "nvidia_nim/*"
       api_key: os.environ/NVIDIA_NIM_API_KEY
 
-  # ---------------- fallback-probe: proves fallback works, on any version ----------------
-  # smoke.sh used to force a fallback with `mock_testing_fallbacks`. LiteLLM strips
-  # that flag from proxy requests as of v1.85.0, so the test would keep passing
-  # while testing nothing. This group's primary points at the discard port (9):
-  # the connection is refused instantly, so the failure is guaranteed, costs no
-  # provider quota, and sends no traffic outside the host.
-  #
-  # EXPECTED: /health reports this deployment unhealthy. That is the point.
-  # Phase 3: exclude fallback-probe* from the "deployment unhealthy" alert rule.
-  # Not in any team's `models` allowlist -> only the master key can call it.
-  - model_name: fallback-probe
-    litellm_params:
-      model: openai/probe-never-answers
-      api_base: http://127.0.0.1:9/v1
-      api_key: "probe-not-a-real-key"
-      timeout: 2
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
-  - model_name: fallback-probe-fb1
-    litellm_params:
-      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
-      api_key: os.environ/NVIDIA_NIM_API_KEY
-      temperature: 0.0
-      max_tokens: 16
-      rpm: 2                   # over-subscribes the nvidia 40 rpm budget by 2 on
-      max_parallel_requests: 1 # purpose: smoke runs rarely, a wrong test costs more
-      input_cost_per_token: 0.0
-      output_cost_per_token: 0.0
-
 # PRICING RULE — do not skip this when adding a deployment.
 # Spend tracking multiplies tokens by input_cost_per_token / output_cost_per_token.
 # Leaving them 0.0 on a PAID model makes spend $0, which means every max_budget on
@@ -314,8 +294,9 @@ router_settings:
   # already stored was produced by the OLD model and cannot be queried with the
   # new one, so a switch means re-embedding the corpus. Bump the collection name
   # on the app side at the same time so a half-migrated index is impossible.
-  model_group_alias:
-    embedding: embedding-google
+  # Commented out with the Google groups above; `embedding` pointed at embedding-google.
+  # model_group_alias:
+  #   embedding: embedding-google
   # The adapter re-enters native auth/quotas for each of at most three attempts.
   # Provider transport retries are also disabled by the mandatory prehook.
   num_retries: 0
@@ -334,8 +315,10 @@ router_settings:
   # lists held only those groups, so they are gone rather than left empty.
   # Gateway adapter executes these finite lists through native auth/quotas on
   # every attempt. Explicit claude/gemini aliases have no cross-provider list.
-  fallbacks:
-    - {fallback-probe: [fallback-probe-fb1]}
+  # No fallbacks. The four business groups that had chains were removed on 2026-10-24, and the probe that proved
+  # fallback still worked went with them the same day: its fb1 target was the NVIDIA model this account cannot
+  # invoke, so the probe answered 500 and the chain it demonstrated had been dead for some time. A probe that always
+  # fails is worse than no probe -- it reads as configured. Restoring fallback needs a second provider that answers.
 
 litellm_settings:
   set_verbose: False         # required off in production

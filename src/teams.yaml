@@ -90,9 +90,10 @@ teams:
 
 # Model groups no team may call, whatever `aliases` says. fallback-probe's
 # primary points at the discard port on purpose; only the master key needs it.
-never_grant:
-  - fallback-probe
-  - fallback-probe-fb1
+# Absolutely refused, even to a team that names one. Empty since 2026-10-24: the probe aliases that lived here were
+# removed with the fallback they demonstrated. Keep the key -- the next unservable alias belongs here, not in
+# wildcard_excludes, which only hides a name from "*".
+never_grant: []
 
 # Excluded from `aliases: ["*"]`, but granted to a team that names them. RAG's chat aliases bill to the academic
 # assistant's budget, so no other team should inherit them by wildcard -- and never_grant is the wrong tool for

@@ -110,6 +110,23 @@ def test_claude_rejects_incompatible_parameters_before_upstream(params):
 
 
 @pytest.mark.usefixtures("native_litellm")
+@pytest.mark.parametrize("alias", ["chat.fast", "chat.critic", "chat.strong"])
+@pytest.mark.parametrize("params", [{"temperature": 0}, {"top_k": 1}])
+def test_chat_aliases_reject_incompatible_parameters_like_their_base_models(alias, params):
+    """They run the same Anthropic models as claude and sonnet, so they must refuse the same requests here.
+
+    Until 2026-10-24 they were absent from the alias list in provider_policy, so this check passed them through. The
+    native router then found no deployment able to serve the request and answered 429, which tells a caller to wait
+    for something that can never succeed, and fills a rate-limit counter with requests that were never rate limited.
+    """
+    from fastapi import HTTPException
+    from gateway_hooks import GatewayPolicyHook
+    with pytest.raises(HTTPException) as exc:
+        asyncio.run(GatewayPolicyHook().async_pre_call_hook(None, None, {"model": alias, **params}, "acompletion"))
+    assert exc.value.status_code == 400
+
+
+@pytest.mark.usefixtures("native_litellm")
 @pytest.mark.parametrize("params", [{}, {"temperature": 1}, {"top_p": 0.99}])
 def test_claude_supported_sampling_is_unchanged(params, monkeypatch):
     from gateway_hooks import GatewayPolicyHook
@@ -196,7 +213,11 @@ def test_provider_configuration_preserves_legacy_embedding_dimensions_and_reject
     assert deployments["claude"]["litellm_params"]["model"] == "anthropic/claude-haiku-5-5"
     assert "temperature" not in deployments["claude"]["litellm_params"]
     assert deployments["gemini"]["litellm_params"]["model"] == "gemini/gemini-3.8-flash"
-    assert deployments["embedding-google"]["litellm_params"]["dimensions"] == 1536
+    # embedding-google is commented out in config.yaml while this deployment has no Google key. The width is
+    # still pinned whenever the group exists, because mixing widths corrupts a collection silently; there is
+    # simply nothing to pin when it is absent.
+    if "embedding-google" in deployments:
+        assert deployments["embedding-google"]["litellm_params"]["dimensions"] == 1536
     assert deployments["embed.default"]["litellm_params"]["model"] == "ollama/bge-m3"
 
 

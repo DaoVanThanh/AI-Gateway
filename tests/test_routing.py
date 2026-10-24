@@ -142,21 +142,23 @@ def test_routed_stream_failure_never_sends_second_response_or_retries(monkeypatc
     assert outgoing[-1].get("more_body") is False
 
 
-def test_fallback_configuration_matches_finite_adapter_and_has_no_cycle():
+def test_no_fallback_is_configured_and_the_adapter_agrees():
+    """This gateway has no fallback at all, and that is the intended state rather than an oversight.
+
+    The supervisor/worker/router/summarizer chains were removed with their groups on 2026-10-24, and the probe that
+    demonstrated fallback went the same day: its fb1 target was the NVIDIA model this account cannot invoke, so the
+    probe answered 500 and had been proving nothing. The check that remains is that the config and the adapter say
+    the same thing, so a chain cannot be added to one without the other, and that no paid alias acquires one by
+    accident -- claude, sonnet and the chat aliases must each be exactly one upstream call or none.
+    """
     from pathlib import Path
     import yaml
     from gateway_routing import fallback_map
     settings = yaml.safe_load((Path(__file__).resolve().parents[1] / "src/config.yaml").read_text(encoding="utf-8"))["router_settings"]
-    graph = {k:v for rule in settings["fallbacks"] for k,v in rule.items()}
-    assert fallback_map(settings["fallbacks"]) == graph
-    # The supervisor/worker/router/summarizer chains went with those groups on 2026-10-24; the probe is what is left,
-    # and it is the one chain that must keep working, since smoke.sh proves fallback through it.
-    assert graph["fallback-probe"] == ["fallback-probe-fb1"]
-    assert not {"claude", "gemini", "sonnet"}.intersection(graph) and settings["num_retries"] == 0
-    def visit(node, ancestors):
-        assert node not in ancestors
-        for target in graph.get(node, []): visit(target, ancestors | {node})
-    for node in graph: visit(node, set())
+    declared = settings.get("fallbacks") or []
+    assert declared == [], "a fallback chain reappeared in config.yaml; the adapter and smoke.sh both assume none"
+    assert fallback_map(declared) == {}
+    assert settings["num_retries"] == 0
 
 
 # ---- what survives a client disconnect --------------------------------------------------------------------------

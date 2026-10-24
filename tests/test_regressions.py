@@ -119,3 +119,24 @@ def test_smoke_pricing_accepts_resolved_paid_price():
     info = {"data": [{"model_name": "worker", "litellm_params": {"model": "anthropic/claude-sonnet-4-6"},
                       "model_info": {"input_cost_per_token": 0.000003, "output_cost_per_token": 0.000015}}]}
     assert jq.compile(expression).input_value(info).all() == [], "Resolved paid deployment wrongly reported unpriced"
+
+
+@pytest.mark.usefixtures("native_litellm")
+@pytest.mark.parametrize("field", ["tools", "messages"])
+def test_a_present_but_null_optional_collection_is_not_a_permission_error(field, monkeypatch):
+    """OpenAI clients send `tools: null` to mean "no tools"; the hook used to iterate it and die.
+
+    data.get("tools", []) returns None when the key is present with a null value, so the default never applied. The
+    TypeError surfaced to the caller as 403, which says the key is not allowed to do this -- a caller with a correct
+    key and a legal request reading that it lacks permission, and no provider call in sight to explain it.
+    """
+    from gateway_hooks import GatewayPolicyHook
+    from test_guardrails import auth, runtime
+    data = {"model": "claude", "messages": [{"role": "user", "content": "safe request"}], field: None}
+
+    async def run():
+        async with runtime(monkeypatch) as (proxy, _):
+            return await proxy.pre_call_hook(auth(), copy.deepcopy(data), "acompletion")
+
+    result = asyncio.run(run())
+    assert result is not None, "a null optional collection must read as absent, not raise"

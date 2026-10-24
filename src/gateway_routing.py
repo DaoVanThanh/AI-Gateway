@@ -130,10 +130,6 @@ def retryable(error):
     return isinstance(error, (litellm.RateLimitError, litellm.Timeout, litellm.ServiceUnavailableError,
         litellm.APIConnectionError, litellm.ContentPolicyViolationError, litellm.ContextWindowExceededError))
 
-# Acyclic public groups. Native LB still chooses a deployment within each group.
-FALLBACKS = {"supervisor": ["worker", "gemini"], "worker": ["gemini"],
-             "router": ["worker", "gemini"], "summarizer": ["worker", "gemini"],
-             "fallback-probe": ["fallback-probe-fb1"]}
 
 
 def deployment_identity(deployment):

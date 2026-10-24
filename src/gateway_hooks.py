@@ -462,13 +462,13 @@ class GatewayPolicyHook(CustomLogger):
             prompt = data.get("prompt")
             if prompt is not None and not isinstance(prompt, str) and not (isinstance(prompt, list) and all(isinstance(p, str) for p in prompt)):
                 raise HTTPException(400, "Tokenized prompts cannot be inspected")
-            for message in data.get("messages", []):
+            for message in data.get("messages") or []:
                 content = message.get("content") if isinstance(message, dict) else False
                 if content is not None and not isinstance(content, (str, list)):
                     raise HTTPException(400, "Message content cannot be inspected")
                 if isinstance(content, list) and any(not isinstance(c, dict) for c in content):
                     raise HTTPException(400, "Message content cannot be inspected")
-            if any(tool.get("type", "function") != "function" for tool in data.get("tools", [])):
+            if any(tool.get("type", "function") != "function" for tool in data.get("tools") or []):
                 raise HTTPException(400, "Hosted tool context cannot be inspected")
             # 0 asks for the sampled token's own probability on the legacy API: only null and false ask for none.
             if any(data.get(f) is not None and data.get(f) is not False for f in ("logprobs", "top_logprobs")):

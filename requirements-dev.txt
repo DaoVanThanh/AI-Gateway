@@ -3,3 +3,7 @@ pytest==9.1.1
 jq==1.13.0
 # Native proxy guardrail types imported by the regression tests.
 fastapi==0.146.0
+# tests/ import src/gateway_app.py, which imports litellm.proxy.proxy_server. The
+# bare litellm pin in requirements.txt does not bring backoff, apscheduler, orjson
+# or uvicorn, so a clean venv cannot even collect the suite.
+litellm[proxy]==1.106.0

@@ -11,13 +11,20 @@ SONNET_MODEL = "anthropic/claude-sonnet-5-5"
 GEMINI_MODEL = "gemini/gemini-3.8-flash"
 GEMINI_PRICE_VALID_UNTIL = date(2026, 12, 31)
 
+# Every alias and model string that reaches an Anthropic deployment. Listing them in one place is the point: when
+# chat.fast, chat.critic and chat.strong were added they were left out of the check below, so a request Anthropic
+# cannot honour -- temperature 0, say -- was not refused here. It went on to the native router, whose pre-call check
+# filtered out the only deployment and returned 429, telling the caller to wait for a request that can never succeed.
+HAIKU_ALIASES = ("claude", "chat.fast", "chat.critic", CLAUDE_MODEL, "claude-haiku-5-5")
+SONNET_ALIASES = ("sonnet", "chat.strong", SONNET_MODEL, "claude-sonnet-5-5")
+
 
 def incompatibility_reason(model: str, data: dict) -> str | None:
     """Return why Haiku cannot honor a request, without altering any parameter."""
     if model in ("openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free") and (data.get("response_format") or {}).get("type") == "json_schema":
         return "selected model does not support structured response schemas"
-    sonnet = model in ("sonnet", SONNET_MODEL, "claude-sonnet-5-5")
-    if not sonnet and model not in ("claude", CLAUDE_MODEL, "claude-haiku-5-5"):
+    sonnet = model in SONNET_ALIASES
+    if not sonnet and model not in HAIKU_ALIASES:
         return None
     # Check the provider payload too: extra_body may override top-level fields
     # when native provider translation assembles the actual upstream body.
@@ -30,16 +37,16 @@ def incompatibility_reason(model: str, data: dict) -> str | None:
         if reason:
             return reason
     if params.get("temperature") is not None and params["temperature"] != 1:
-        return "claude supports only temperature=1"
+        return "this model supports only temperature=1"
     if params.get("top_p") is not None and params["top_p"] != 0.99:
-        return "claude supports only top_p=0.99"
+        return "this model supports only top_p=0.99"
     if params.get("temperature") is not None and params.get("top_p") is not None:
-        return "claude does not support temperature and top_p together"
+        return "this model does not support temperature and top_p together"
     if params.get("top_k") is not None:
-        return "claude does not support top_k"
+        return "this model does not support top_k"
     messages = params.get("messages") or []
     if messages and messages[-1].get("role") == "assistant":
-        return "claude does not support assistant prefill"
+        return "this model does not support assistant prefill"
     return None
 
 
