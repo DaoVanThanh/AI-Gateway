@@ -1,3 +1,6 @@
+> Current upgrade deployment and safety gates: [Operations runbook](docs/operations.md).
+> Production cutover is pending task7. Do not run legacy paid smoke scripts outside the USD 5 capped runner.
+
 # LLM Gateway
 
 Gateway LLM nội bộ trên nền **LiteLLM Proxy** (self-host, Docker, port 4000). Phục vụ các app LangChain/LangGraph qua API OpenAI-compatible, nhiều team dùng chung với virtual key + budget riêng.
@@ -72,7 +75,7 @@ Giao diện web: Admin UI `localhost:4000/ui` · Grafana `localhost:3000` · Pro
 
 Vào Grafana → folder **LLM Gateway** → dashboard *overview*: rate/error/latency lấy từ span, spend + cache hit lấy từ Postgres, log gateway lấy từ Loki. Trace xem ở Explore → datasource **Tempo**.
 
-Cổng debug (loopback, không auth — đừng bind ra ngoài): collector metrics `localhost:8889` · Tempo `localhost:3200` · Loki `localhost:3100` · TLS edge `https://localhost:8443` (cert CA nội bộ của Caddy, cần `curl -k`).
+Cổng debug (loopback, không auth — đừng bind ra ngoài): collector metrics `localhost:8889` · Tempo `localhost:3200` · Loki `localhost:3100` · TLS edge `https://llm-gateway.home.arpa:8443` (cert CA nội bộ của Caddy, cần `curl -k`).
 
 ## 8 tính năng
 
@@ -90,7 +93,7 @@ Cổng debug (loopback, không auth — đừng bind ra ngoài): collector metri
 ## Cấu trúc
 
 ```
-├── docker-compose.yml       # 13 service. litellm pin docker.litellm.ai .. main-v1.77.7-stable
+├── docker-compose.yml       # verified LiteLLM 1.106.0 digest; see docs/operations.md
 ├── .env.example             # copy → .env, điền secrets
 ├── .team-key.txt            # virtual key của default-team (gitignored, sinh lúc dựng)
 ├── src/

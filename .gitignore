@@ -22,3 +22,6 @@ caddy_config/
 __pycache__/
 *.pyc
 .pytest_cache/
+
+# generated per rehearsal run from ops/staging/config.yaml
+ops/rollout/drill.config.yaml

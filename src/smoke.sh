@@ -156,12 +156,13 @@ fi
 say "pricing guard: a paid deployment with zero cost makes max_budget a no-op"
 if command -v jq >/dev/null 2>&1; then
   MINFO="$(curl -fsS -H "$AUTH" "$BASE/model/info")" || die "/model/info"
-  # Free tiers and the local probe are allowed to price at 0.
+  # Free tiers, local Ollama models and the local probe are allowed to price at 0.
   UNPRICED="$(echo "$MINFO" | jq -r '
     .data[]
-    | select(((.litellm_params.model // "") | test(":free|^nvidia_nim/|^openai/probe-")) | not)
-    | select((((.litellm_params.input_cost_per_token  // 0) | tonumber) == 0)
-         and (((.litellm_params.output_cost_per_token // 0) | tonumber) == 0))
+    | select(((.model_name // "") | test("/|\\*")) | not)
+    | select(((.litellm_params.model // "") | test(":free|^nvidia_nim/|^openai/probe-|^ollama/")) | not)
+    | select((((.model_info.input_cost_per_token // .litellm_params.input_cost_per_token // 0) | tonumber) == 0)
+         and (((.model_info.output_cost_per_token // .litellm_params.output_cost_per_token // 0) | tonumber) == 0))
     | .model_name' 2>/dev/null | sort -u | tr '\n' ' ')"
   [ -z "${UNPRICED// /}" ] \
     && ok "every paid deployment declares per-token pricing" \
@@ -172,7 +173,7 @@ elif command -v uv >/dev/null 2>&1; then
   MINFO="$(curl -fsS -H "$AUTH" "$BASE/model/info")" || die "/model/info"
   UNPRICED="$(printf '%s' "$MINFO" | uv run --quiet --no-project python -c '
 import json, re, sys
-FREE = re.compile(r":free|^nvidia_nim/|^openai/probe-")
+FREE = re.compile(r":free|^nvidia_nim/|^openai/probe-|^ollama/")
 bad = set()
 for m in json.load(sys.stdin).get("data", []):
     name = m.get("model_name") or ""

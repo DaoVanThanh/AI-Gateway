@@ -1,0 +1,4 @@
+openai==2.54.0
+langsmith==0.14.11
+PyYAML==6.0.3
+litellm==1.106.0

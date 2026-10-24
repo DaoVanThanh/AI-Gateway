@@ -1,0 +1,188 @@
+# Mock staging profile. Clients choose their model explicitly; there is no `auto` alias.
+model_list:
+- model_name: worker
+  litellm_params:
+    model: openai/staging-worker
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 0
+    output_cost_per_token: 0
+- model_name: embed.default
+  litellm_params:
+    model: openai/text-embedding-3-small
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 0
+    output_cost_per_token: 0
+- model_name: claude
+  litellm_params:
+    model: openai/staging-claude
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+- model_name: gemini
+  litellm_params:
+    model: openai/staging-gemini
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+- model_name: supervisor
+  litellm_params:
+    model: openai/staging-supervisor
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+- model_name: supervisor
+  litellm_params:
+    model: openai/staging-supervisor-second
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 0
+    output_cost_per_token: 0
+- model_name: sonnet
+  litellm_params:
+    model: openai/staging-sonnet
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+# RAG's chat aliases as mocks, so the stage exercises the adapter headers and the spend row they rely on.
+- model_name: chat.fast
+  litellm_params:
+    model: openai/staging-chat-fast
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    num_retries: 0
+    cooldown_time: 0
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+- model_name: chat.critic
+  litellm_params:
+    model: openai/staging-chat-critic
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    num_retries: 0
+    cooldown_time: 0
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+- model_name: chat.strong
+  litellm_params:
+    model: openai/staging-chat-strong
+    api_base: http://mock-provider:8080/v1
+    api_key: staging-fake-key
+    num_retries: 0
+    cooldown_time: 0
+    input_cost_per_token: 1.0e-07
+    output_cost_per_token: 5.0e-07
+router_settings:
+  num_retries: 0
+  redis_url: os.environ/REDIS_URL
+  disable_cooldowns: true
+  fallbacks:
+  - supervisor:
+    - worker
+    - sonnet
+  - worker:
+    - sonnet
+litellm_settings:
+  drop_params: false
+  callbacks:
+  - gateway_hooks.proxy_handler_instance
+  - gateway_hooks.telemetry_handler
+  cache: true
+  cache_params:
+    type: redis
+    url: os.environ/REDIS_URL
+    namespace: staging.response_cache
+    ttl: 3600
+    supported_call_types:
+    - acompletion
+    - aembedding
+  turn_off_message_logging: true
+  suppress_debug_info: true
+guardrails:
+- guardrail_name: presidio-pii
+  litellm_params:
+    guardrail: presidio
+    mode: pre_call
+    default_on: false
+    output_parse_pii: false
+    pii_entities_config:
+      EMAIL_ADDRESS: MASK
+      PHONE_NUMBER: MASK
+      # PERSON deliberately absent, as in src/config.yaml: see docs/upgrade-acceptance.md.
+      CREDIT_CARD: BLOCK
+      IBAN_CODE: BLOCK
+      VN_CCCD: MASK
+      VN_PHONE: MASK
+      VN_MST: MASK
+- guardrail_name: presidio-pii-output
+  litellm_params:
+    guardrail: presidio
+    mode: post_call
+    default_on: false
+    output_parse_pii: false
+    apply_to_output: true
+    pii_entities_config:
+      EMAIL_ADDRESS: MASK
+      PHONE_NUMBER: MASK
+      # PERSON deliberately absent, as in src/config.yaml: see docs/upgrade-acceptance.md.
+      CREDIT_CARD: BLOCK
+      IBAN_CODE: BLOCK
+      VN_CCCD: MASK
+      VN_PHONE: MASK
+      VN_MST: MASK
+- guardrail_name: content-filter
+  litellm_params:
+    guardrail: litellm_content_filter
+    mode: pre_call
+    default_on: false
+    patterns:
+    - pattern_type: prebuilt
+      pattern_name: aws_access_key
+      action: BLOCK
+    - pattern_type: prebuilt
+      pattern_name: aws_secret_key
+      action: BLOCK
+    - pattern_type: prebuilt
+      pattern_name: github_token
+      action: BLOCK
+    - pattern_type: prebuilt
+      pattern_name: slack_token
+      action: BLOCK
+    - pattern_type: prebuilt
+      pattern_name: generic_api_key
+      action: BLOCK
+    - pattern_type: regex
+      name: credentials
+      pattern: (?i)(?:password|passwd|secret|api[_ -]?key)"?\s*[:=]\s*[^\s]{4,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN
+        (?:RSA |EC |OPENSSH )?PRIVATE KEY-----
+      action: BLOCK
+    categories:
+    - category: harmful_child_safety
+      enabled: true
+      action: BLOCK
+    - category: harmful_illegal_weapons
+      enabled: true
+      action: BLOCK
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  store_model_in_db: false
+  background_health_checks: false
+  fail_closed_rate_limit_enforcement: true
+  fail_closed_budget_enforcement: true
+  store_prompts_in_spend_logs: false
+  spend_logs_metadata_fields:
+    include:
+    - user_api_key_alias
+    - user_api_key_team_id
+    - user_api_key_user_id
+    - spend_logs_metadata
+    - usage_object
+    - applied_guardrails
+  maximum_spend_logs_retention_period: 90d
+  disable_error_logs: true
+  proxy_batch_write_at: 1

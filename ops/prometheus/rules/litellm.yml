@@ -38,10 +38,7 @@ groups:
         annotations:
           summary: "{{ $labels.job }} exporter is down (currently the only live alert)"
           description: >-
-            Redis down does not stop the gateway, it stops shared rate limiting:
-            each replica then counts rpm alone and they jointly exceed the
-            provider quota, which surfaces as provider 429s rather than as a
-            Redis problem. Postgres down stops spend logging and new-key auth.
+            Redis loss fails admission closed; investigate the cache/quota backend. Postgres down stops spend logging and new-key auth.
 
       - alert: OtelCollectorDown
         expr: up{job="otel-collector"} == 0
@@ -86,8 +83,8 @@ groups:
           summary: "span metrics are missing — every gateway-quality alert is blind"
           description: >-
             No traces_span_metrics_calls_total series exists. Check, in order:
-            litellm_settings.callbacks contains "otel";
-            OTEL_EXPORTER=otlp_grpc and OTEL_ENDPOINT=http://otel-collector:4317;
+            litellm_settings.callbacks contains gateway_hooks.telemetry_handler;
+            OTEL_ENDPOINT=http://otel-collector:4317;
             curl localhost:8889/metrics returns something;
             the otel-collector target is up in Prometheus.
 
@@ -101,8 +98,8 @@ groups:
         # fallback-probe exclusion only works together with this filter.
         # clamp_min keeps the ratio defined when the denominator is 0.
         expr: |
-          sum(rate(traces_span_metrics_calls_total{span_name="litellm_request", status_code="STATUS_CODE_ERROR", gen_ai_request_model!~".*probe-never-answers.*"}[5m]))
-            / clamp_min(sum(rate(traces_span_metrics_calls_total{span_name="litellm_request", gen_ai_request_model!~".*probe-never-answers.*"}[5m])), 0.001) > 0.05
+          sum(rate(traces_span_metrics_calls_total{span_name="litellm_request", status_code="STATUS_CODE_ERROR"}[5m]))
+            / clamp_min(sum(rate(traces_span_metrics_calls_total{span_name="litellm_request"}[5m])), 0.001) > 0.05
         for: 5m
         labels:
           severity: critical

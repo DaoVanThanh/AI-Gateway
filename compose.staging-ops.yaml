@@ -1,0 +1,119 @@
+# Isolated operations extension; use with compose.staging.yaml and fake staging.env.
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.156.0
+    command:
+    - --config=/etc/otelcol-contrib/config.yaml
+    volumes:
+    - ./ops/otel/collector.yaml:/etc/otelcol-contrib/config.yaml:ro
+    expose:
+    - '8888'
+  tempo:
+    image: grafana/tempo:2.10.6
+    command:
+    - -config.file=/etc/tempo/tempo.yaml
+    volumes:
+    - ./ops/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
+    - staging_tempo_data:/var/tempo
+    expose:
+    - '4317'
+  loki:
+    image: grafana/loki:3.7.3
+    command:
+    - -config.file=/etc/loki/loki.yaml
+    volumes:
+    - ./ops/loki/loki.yaml:/etc/loki/loki.yaml:ro
+    - staging_loki_data:/loki
+  alloy:
+    image: grafana/alloy:v1.17.1
+    command:
+    - run
+    - --server.http.listen-addr=0.0.0.0:12345
+    - --storage.path=/var/lib/alloy/data
+    - /etc/alloy/config.alloy
+    volumes:
+    - ./ops/alloy/config.alloy:/etc/alloy/config.alloy:ro
+    - staging_events:/var/log/gateway:ro
+    - staging_alloy_data:/var/lib/alloy/data
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    command:
+    - --config.file=/etc/prometheus/prometheus.yml
+    - --storage.tsdb.path=/prometheus
+    - --storage.tsdb.retention.time=30d
+    - --web.enable-lifecycle
+    volumes:
+    - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    - ./ops/prometheus/rules:/etc/prometheus/rules:ro
+    - staging_prometheus_data:/prometheus
+  alertmanager:
+    image: prom/alertmanager:v0.27.0
+    volumes:
+    - ./ops/alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    - staging_alertmanager_data:/alertmanager
+  grafana:
+    image: grafana/grafana:11.1.0
+    volumes:
+    - ./ops/grafana/provisioning:/etc/grafana/provisioning:ro
+    - staging_grafana_data:/var/lib/grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: staging-ops-only
+      GF_LEDGER_HOST: postgres
+      GF_LEDGER_PORT: '5432'
+      GF_LEDGER_DB: gateway
+      GF_LEDGER_USER: staging
+      GF_LEDGER_PASSWORD: staging-local-only
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.15.0
+    volumes: []
+    environment:
+      DATA_SOURCE_URI: postgres:5432/gateway?sslmode=disable
+      DATA_SOURCE_USER: staging
+      DATA_SOURCE_PASS: staging-local-only
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.62.0
+    volumes: []
+    environment:
+      REDIS_ADDR: redis://redis:6379
+  caddy:
+    image: caddy:2.11.4-alpine
+    volumes:
+    - ./ops/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+    - staging_caddy_data:/data
+    - staging_caddy_config:/config
+    environment:
+      CADDY_SITE: https://llm-gateway.home.arpa:8443
+    ports:
+    - 127.0.0.1:14443:8443
+    networks:
+    - default
+    - ops-edge
+  backup:
+    image: postgres:17-bookworm
+    entrypoint:
+    - bash
+    - /ops/backup.sh
+    - daily
+    volumes:
+    - ./ops/backup:/ops:ro
+    - staging_gateway_backups:/backups
+    environment:
+      PGHOST: postgres
+      PGDATABASE: gateway
+      # Follows ${DB_SCHEMA} the way production's backup service does, so a rehearsal on production's layout dumps the
+      # schema that holds the tables. Hardcoded `public` made backup_restore_verified fail with every count -> None.
+      PGSCHEMA: ${DB_SCHEMA:-public}
+      PGUSER: staging
+      PGPASSWORD: staging-local-only
+volumes:
+  staging_tempo_data: {}
+  staging_loki_data: {}
+  staging_alloy_data: {}
+  staging_prometheus_data: {}
+  staging_alertmanager_data: {}
+  staging_grafana_data: {}
+  staging_caddy_data: {}
+  staging_caddy_config: {}
+  staging_gateway_backups: {}
+networks:
+  ops-edge: {}

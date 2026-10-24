@@ -1,185 +1,279 @@
 {
   "uid": "llm-gateway-overview",
-  "title": "LLM Gateway — overview",
-  "description": "Prometheus panels read span metrics derived by the OTel collector (LiteLLM's own /metrics is enterprise-gated). Postgres panels read LiteLLM_SpendLogs, which is exact — Prometheus counters reset when the gateway restarts.",
-  "tags": ["llm-gateway"],
+  "title": "LLM Gateway - overview",
+  "description": "Metadata-only OSS telemetry; Postgres ledger is authoritative for native spend. Response tokens include cache hits; billable excludes full hits.",
+  "tags": [
+    "llm-gateway"
+  ],
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 1,
   "editable": false,
   "refresh": "30s",
-  "time": { "from": "now-6h", "to": "now" },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
   "templating": {
     "list": [
       {
-        "name": "model",
-        "label": "model",
-        "type": "query",
-        "datasource": { "type": "prometheus", "uid": "prometheus" },
-        "query": "label_values(traces_span_metrics_calls_total{span_name=\"litellm_request\"}, gen_ai_request_model)",
-        "includeAll": true,
-        "multi": true,
-        "current": { "text": "All", "value": "$__all" },
-        "refresh": 2
+        "name": "schema",
+        "label": "Ledger schema",
+        "type": "custom",
+        "query": "litellm,public",
+        "current": {
+          "text": "litellm",
+          "value": "litellm"
+        },
+        "options": [
+          {
+            "text": "litellm",
+            "value": "litellm",
+            "selected": true
+          },
+          {
+            "text": "public",
+            "value": "public",
+            "selected": false
+          }
+        ]
       }
     ]
   },
   "panels": [
     {
-      "type": "row",
-      "title": "Traffic (span metrics via otel-collector)",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
-      "collapsed": false,
-      "panels": []
-    },
-    {
+      "id": 1,
+      "title": "Cost (USD, cumulative since process start)",
       "type": "timeseries",
-      "title": "Requests/s by model",
-      "description": "One span per attempt. A retry or a fallback shows as an extra call here, so this is attempts, not client requests.",
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 1 },
-      "fieldConfig": {
-        "defaults": { "unit": "reqps", "custom": { "fillOpacity": 10 } },
-        "overrides": []
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (gen_ai_request_model) (rate(traces_span_metrics_calls_total{span_name=\"litellm_request\", gen_ai_request_model=~\"$model\"}[5m]))",
-          "legendFormat": "{{gen_ai_request_model}}"
+          "expr": "sum(gateway_cost_total)",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
         }
       ]
     },
     {
+      "id": 2,
+      "title": "Response tokens vs billable tokens",
       "type": "timeseries",
-      "title": "Error rate %",
-      "description": "Threshold for the HighFailureRate alert is 5%. fallback-probe is excluded — it fails by design.",
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "percent",
-          "min": 0,
-          "custom": { "fillOpacity": 10 },
-          "thresholds": {
-            "mode": "absolute",
-            "steps": [
-              { "color": "green", "value": null },
-              { "color": "red", "value": 5 }
-            ]
-          }
-        },
-        "overrides": []
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 0
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "100 * sum(rate(traces_span_metrics_calls_total{span_name=\"litellm_request\", status_code=\"STATUS_CODE_ERROR\", gen_ai_request_model!~\".*probe-never-answers.*\"}[5m])) / clamp_min(sum(rate(traces_span_metrics_calls_total{span_name=\"litellm_request\", gen_ai_request_model!~\".*probe-never-answers.*\"}[5m])), 0.001)",
-          "legendFormat": "error %"
-        }
-      ]
-    },
-    {
-      "type": "timeseries",
-      "title": "Latency p50 / p95 / p99",
-      "description": "Buckets are in milliseconds. The SlowResponses alert fires above 30000.",
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 9 },
-      "fieldConfig": { "defaults": { "unit": "ms" }, "overrides": [] },
-      "targets": [
-        {
-          "refId": "A",
-          "expr": "histogram_quantile(0.50, sum(rate(traces_span_metrics_duration_milliseconds_bucket{span_name=\"litellm_request\", gen_ai_request_model=~\"$model\"}[5m])) by (le))",
-          "legendFormat": "p50"
+          "expr": "sum(gateway_response_tokens_total)",
+          "legendFormat": "Response tokens"
         },
         {
           "refId": "B",
-          "expr": "histogram_quantile(0.95, sum(rate(traces_span_metrics_duration_milliseconds_bucket{span_name=\"litellm_request\", gen_ai_request_model=~\"$model\"}[5m])) by (le))",
-          "legendFormat": "p95"
-        },
-        {
-          "refId": "C",
-          "expr": "histogram_quantile(0.99, sum(rate(traces_span_metrics_duration_milliseconds_bucket{span_name=\"litellm_request\", gen_ai_request_model=~\"$model\"}[5m])) by (le))",
-          "legendFormat": "p99"
+          "expr": "sum(gateway_billable_tokens_total)",
+          "legendFormat": "Billable tokens"
         }
       ]
     },
     {
+      "id": 3,
+      "title": "Latency p95 (seconds)",
       "type": "timeseries",
-      "title": "Tokens/s by type",
-      "description": "From LiteLLM's own OTLP metrics (LITELLM_OTEL_INTEGRATION_ENABLE_METRICS=true), not from spans. Name confirmed against the running collector on 2026-08-01. Empty panel means it changed: curl localhost:8889/metrics | grep token",
-      "datasource": { "type": "prometheus", "uid": "prometheus" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 9 },
-      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 8
+      },
       "targets": [
         {
           "refId": "A",
-          "expr": "sum by (gen_ai_token_type) (rate(gen_ai_client_token_usage_sum[5m]))",
-          "legendFormat": "{{gen_ai_token_type}}"
+          "expr": "histogram_quantile(0.95, sum(rate(gateway_duration_seconds_bucket{gateway_kind=\"request\"}[5m])) by (le))",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
         }
       ]
     },
     {
-      "type": "row",
-      "title": "Ledger (Postgres — exact, survives restarts)",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 },
-      "collapsed": false,
-      "panels": []
+      "id": 4,
+      "title": "Failures by provider",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gateway_provider) (rate(traces_span_metrics_calls_total{gateway_outcome=\"failure\"}[5m]))",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Cache tiers",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gateway_cache) (traces_span_metrics_calls_total{span_name=\"gateway_request\"})",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Routing and classifier",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 16
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gateway_kind, gateway_reason) (traces_span_metrics_calls_total)",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Guardrail policy and outcome",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (gateway_policy,gateway_outcome) (traces_span_metrics_calls_total{span_name=\"gateway_request\"})",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (gateway_reason) (traces_span_metrics_calls_total{gateway_kind=\"guardrail\"})",
+          "legendFormat": "{{gateway_reason}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Gateway logs",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "loki"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 24
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{job=\"gateway\"}",
+          "legendFormat": "{{gateway_provider}} {{gateway_cache}} {{gateway_kind}} {{gateway_reason}} {{gateway_policy}} {{gateway_outcome}}"
+        }
+      ]
     },
     {
       "type": "table",
       "title": "Last 7 days by model group",
-      "description": "cache_hit is a TEXT column, not a boolean — hence the string comparison.",
-      "datasource": { "type": "postgres", "uid": "postgres-ledger" },
-      "gridPos": { "h": 9, "w": 14, "x": 0, "y": 18 },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT model_group,\n       COUNT(*)                                                              AS calls,\n       ROUND(100.0 * SUM(CASE WHEN cache_hit = 'True' THEN 1 ELSE 0 END)\n             / NULLIF(COUNT(*), 0), 1)                                     AS cache_hit_pct,\n       ROUND(SUM(spend)::numeric, 4)                                       AS spend_usd,\n       SUM(total_tokens)                                                   AS tokens,\n       ROUND(AVG(EXTRACT(EPOCH FROM (\"endTime\" - \"startTime\")) * 1000))       AS avg_ms\nFROM litellm.\"LiteLLM_SpendLogs\"\nWHERE \"startTime\" > now() - interval '7 days'\nGROUP BY 1\nORDER BY calls DESC;"
-        }
-      ]
-    },
-    {
-      "type": "table",
-      "title": "Last 7 days by team",
-      "description": "The number budgets are enforced against. Stays at 0 while every input_cost_per_token is 0.0 — see the PRICING RULE in src/config.yaml.",
-      "datasource": { "type": "postgres", "uid": "postgres-ledger" },
-      "gridPos": { "h": 9, "w": 10, "x": 14, "y": 18 },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawQuery": true,
-          "rawSql": "SELECT COALESCE(NULLIF(team_id, ''), '(no team — master key)') AS team,\n       COUNT(*)                          AS calls,\n       ROUND(SUM(spend)::numeric, 4)     AS spend_usd\nFROM litellm.\"LiteLLM_SpendLogs\"\nWHERE \"startTime\" > now() - interval '7 days'\nGROUP BY 1\nORDER BY spend_usd DESC NULLS LAST;"
-        }
-      ]
-    },
-    {
-      "type": "row",
-      "title": "Logs (Loki)",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 27 },
-      "collapsed": false,
-      "panels": []
-    },
-    {
-      "type": "logs",
-      "title": "Gateway errors",
-      "description": "Retention is 7 days. Docker's own json-file logs rotate at 50m x 5, so anything older exists only here.",
-      "datasource": { "type": "loki", "uid": "loki" },
-      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 28 },
-      "options": {
-        "showTime": true,
-        "wrapLogMessage": true,
-        "sortOrder": "Descending"
+      "description": "cache_hit is a TEXT column, not a boolean \u00e2\u20ac\u201d hence the string comparison.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "postgres-ledger"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 32
       },
       "targets": [
         {
           "refId": "A",
-          "expr": "{container=\"llm-gateway\"} |~ \"(?i)error|exception|traceback|failed\""
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT model_group,\n       COUNT(*)                                                              AS calls,\n       ROUND(100.0 * SUM(CASE WHEN lower(cache_hit) = 'true' THEN 1 ELSE 0 END)\n             / NULLIF(COUNT(*), 0), 1)                                     AS cache_hit_pct,\n       ROUND(SUM(spend)::numeric, 4)                                       AS spend_usd,\n       SUM(total_tokens)                                                   AS response_tokens,\n       SUM(CASE WHEN lower(cache_hit) = 'true' THEN 0 ELSE total_tokens END) AS billable_tokens,\n       ROUND(AVG(EXTRACT(EPOCH FROM (\"endTime\" - \"startTime\")) * 1000))       AS avg_ms\nFROM ${schema:raw}.\"LiteLLM_SpendLogs\"\nWHERE \"startTime\" > now() - interval '7 days'\nGROUP BY 1\nORDER BY calls DESC;"
         }
-      ]
+      ],
+      "id": 20
+    },
+    {
+      "type": "table",
+      "title": "Last 7 days by team",
+      "description": "The number budgets are enforced against. Stays at 0 while every input_cost_per_token is 0.0 \u00e2\u20ac\u201d see the PRICING RULE in src/config.yaml.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "postgres-ledger"
+      },
+      "gridPos": {
+        "h": 9,
+        "w": 24,
+        "x": 0,
+        "y": 41
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(NULLIF(team_id, ''), '(no team \u00e2\u20ac\u201d master key)') AS team,\n       COUNT(*)                          AS calls,\n       ROUND(SUM(spend)::numeric, 4)     AS spend_usd\nFROM ${schema:raw}.\"LiteLLM_SpendLogs\"\nWHERE \"startTime\" > now() - interval '7 days'\nGROUP BY 1\nORDER BY spend_usd DESC NULLS LAST;"
+        }
+      ],
+      "id": 21
     }
   ]
 }

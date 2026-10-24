@@ -11,37 +11,8 @@ alerting:
         - targets: ["alertmanager:9093"]
 
 scrape_configs:
-  # DISABLED on purpose. /metrics is an ENTERPRISE feature on the pinned LiteLLM
-  # (v1.77.7) — the proxy logs "Prometheus metrics are only available for premium
-  # users" on every boot and serves nothing. Scraping it would leave this target
-  # permanently down and fire a false LiteLLMDown alert forever, which is exactly
-  # how people learn to ignore alerts.
-  #
-  # Gateway-level observability comes from, in order of preference:
-  #   - the Postgres ledger datasource in Grafana (LiteLLM_SpendLogs: one row per
-  #     request with latency, tokens, spend, cache_hit) — exact, and free
-  #   - the docker healthcheck on the litellm container
-  #   - the "otel" callback once Phase 8 lands
-  #
-  # To enable: set LITELLM_LICENSE, re-add "prometheus" to
-  # litellm_settings.callbacks, create ops/prometheus/litellm_key, confirm
-  # /metrics actually returns data, THEN uncomment this job.
-  # - job_name: litellm
-  #   metrics_path: /metrics
-  #   authorization:                 # required from v1.85.0
-  #     type: Bearer
-  #     credentials_file: /etc/prometheus/litellm_key
-  #   static_configs:
-  #     - targets: ["litellm:4000"]
-
-  # THE gateway metrics job. Not litellm:4000 — the collector, which derives RED
-  # metrics from the spans LiteLLM exports over OTLP (spanmetrics connector) and
-  # re-exposes the gen_ai.client.* metrics LiteLLM sends directly. This is the
-  # whole reason Phase 8 exists: it is what /metrics would have given, minus the
-  # licence.
-  #   traces_span_metrics_calls_total{status_code=...}       -> error rate
-  #   traces_span_metrics_duration_milliseconds_bucket        -> p99
-  #   gen_ai_client_token_usage_*, gen_ai_client_token_cost_* -> tokens and cost
+  # OSS metrics from the metadata-only CustomLogger SDK and spanmetrics.
+  # Native Enterprise /metrics is deliberately not assumed or scraped.
   - job_name: otel-collector
     static_configs:
       - targets: ["otel-collector:8889"]

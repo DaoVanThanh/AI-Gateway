@@ -1,0 +1,3 @@
+# Journals and database dumps hold keys and ledger rows. Never commit.
+state/
+__pycache__/

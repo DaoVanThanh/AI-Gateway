@@ -2,7 +2,7 @@
 #
 # Usage:
 #   cp .env.example .env        # fill in secrets first
-#   docker compose up -d        # compose auto-reads .env in this directory
+#   Follow docs/operations.md gates before production cutover.
 #   # Phase guardrails (Presidio PII):
 #   docker compose --profile guardrails up -d
 #
@@ -20,7 +20,7 @@
 # they return after a crash — but NOT after anything that stops them deliberately
 # (`docker desktop stop`, `docker stop`). After such a restart:
 #   docker start pgvector redis     # BEFORE docker compose up -d
-# Otherwise the gateway boots, fails Prisma migrate against
+# Otherwise the gateway boots, fails database connection against
 # host.docker.internal:5432, and sits unhealthy while looking like a config fault.
 #
 # The spend ledger and every virtual key live in the docker volume
@@ -39,80 +39,51 @@ x-logging: &default-logging
 
 services:
   litellm:
-    # Pinned on purpose — never use :latest. Upgrade cadence: bump in staging,
-    # run src/smoke.sh, then roll prod (see README.md).
-    # NOTE: ghcr.io stopped at v1.67; official registry is now docker.litellm.ai (-stable tags)
-    image: docker.litellm.ai/berriai/litellm-database:main-v1.77.7-stable
+    image: ${LITELLM_IMAGE:?set the verified LiteLLM 1.106.0 digest}
     container_name: llm-gateway
+    entrypoint: ["python"]
+    command: ["-m", "uvicorn", "gateway_app:app", "--app-dir", "/gateway", "--host", "0.0.0.0", "--port", "4000", "--no-access-log"]
     ports:
-      # Loopback only — no TLS on this port. Reaching the gateway from another
-      # machine goes through the TLS reverse proxy (see PRODUCTION-ARCHITECTURE.md).
-      # Never revert to "4000:4000" (binds 0.0.0.0) without TLS in front.
       - "127.0.0.1:4000:4000"
     volumes:
-      - ./src/config.yaml:/app/config.yaml:ro
-      - ./src/gateway_hooks.py:/app/gateway_hooks.py:ro
-      # vertex disabled — uncomment when Google/Vertex is set up:
-      # - ./secrets/vertex-sa.json:/app/secrets/vertex-sa.json:ro
-    # One worker per container — scale out with replicas, not workers in here.
-    # TODO: add "--max_requests_before_restart", "10000" to cap memory growth.
-    #       Verify the flag exists on this pinned version first:
-    #         docker compose run --rm --entrypoint litellm litellm --help | grep max_requests
-    #       An unknown flag makes the container refuse to start.
-    command: ["--config", "/app/config.yaml", "--port", "4000", "--num_workers", "1"]
+      - ./src/config.yaml:/gateway/config.yaml:ro
+      - ./src/gateway_app.py:/gateway/gateway_app.py:ro
+      - ./src/gateway_hooks.py:/gateway/gateway_hooks.py:ro
+      - ./src/gateway_context.py:/gateway/gateway_context.py:ro
+      - ./src/gateway_routing.py:/gateway/gateway_routing.py:ro
+      - ./src/gateway_cache.py:/gateway/gateway_cache.py:ro
+      - ./src/provider_policy.py:/gateway/provider_policy.py:ro
+      - ./src/gateway_operations.py:/gateway/gateway_operations.py:ro
+      - ./src/gateway_telemetry.py:/gateway/gateway_telemetry.py:ro
+      - gateway_events:/var/log/gateway
     environment:
-      # PRODUCTION stops litellm from calling load_dotenv(); ERROR trims log noise.
-      LITELLM_MODE: ${LITELLM_MODE:-PRODUCTION}
-      LITELLM_LOG: ${LITELLM_LOG:-ERROR}
+      LITELLM_IMAGE: ${LITELLM_IMAGE:?set the verified LiteLLM 1.106.0 digest}
+      CONFIG_FILE_PATH: /gateway/config.yaml
+      DISABLE_SCHEMA_UPDATE: "true"
+      LITELLM_MODE: PRODUCTION
+      LITELLM_LOG: ERROR
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      STORE_PROMPTS_IN_SPEND_LOGS: "False"
+      LEGACY_MULTI_INSTANCE_RATE_LIMITING: "false"
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY}
-      # keys/teams/spend (Prisma auto-migrates the "litellm" database on boot)
       DATABASE_URL: ${DATABASE_URL}
-      # response cache + router state
       REDIS_URL: ${REDIS_URL}
-      # Providers (NVIDIA_NIM_API_KEY maps from legacy NVIDIA_API_KEY name)
+      SEMANTIC_REDIS_URL: ${SEMANTIC_REDIS_URL:-redis://host.docker.internal:6379/0}
+      SEMANTIC_OLLAMA_URL: ${SEMANTIC_OLLAMA_URL:-http://host.docker.internal:41434}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY}
       NVIDIA_NIM_API_KEY: ${NVIDIA_API_KEY}
-      # Google AI Studio key (AIzaSy...) -> LiteLLM's "gemini/" provider. This is
-      # NOT vertex_ai/, which needs a service-account JSON instead. LiteLLM reads
-      # GEMINI_API_KEY, so the .env name is mapped across here.
       GEMINI_API_KEY: ${GOOGLE_API_KEY:-}
-      # vertex disabled — uncomment when Google/Vertex is set up:
-      # VERTEX_PROJECT_ID: ${VERTEX_PROJECT_ID}
-      # VERTEX_LOCATION: ${VERTEX_LOCATION}
-      # Observability
-      LANGSMITH_API_KEY: ${LANGSMITH_API_KEY:-}
-      LANGSMITH_PROJECT: ${LANGSMITH_PROJECT:-llm-gateway-prod}
-      # --- OpenTelemetry (the "otel" callback in src/config.yaml) ---
-      # gRPC, not http, on purpose. LiteLLM's metric exporter is gRPC-only and is
-      # handed the SAME endpoint string as the trace exporter; with otlp_http that
-      # string has to end in /v1/traces, and the metric exporter then posts gRPC
-      # into an HTTP trace path and fails without saying so.
-      OTEL_EXPORTER: ${OTEL_EXPORTER:-otlp_grpc}
-      OTEL_ENDPOINT: ${OTEL_ENDPOINT:-http://otel-collector:4317}
-      # http:// in the endpoint is what tells the gRPC exporter to skip TLS.
-      #
-      # Turns on gen_ai.client.operation.duration / .token.usage / .token.cost as
-      # real OTLP metrics. This is NOT enterprise-gated, unlike /metrics.
-      LITELLM_OTEL_INTEGRATION_ENABLE_METRICS: "true"
-      # Events carry the prompt text as span events, which the collector's
-      # attribute scrubber does NOT reach. Leave off unless you add an event-aware
-      # processor to ops/otel/collector.yaml first.
-      LITELLM_OTEL_INTEGRATION_ENABLE_EVENTS: "false"
-      # general_settings.alerting -- unset means LiteLLM skips sending, not an error
-      SLACK_WEBHOOK_URL: ${SLACK_WEBHOOK_URL:-}
-      # Admin UI login (internal network only — never expose 4000 publicly without TLS)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-${CLAUDE_API_KEY:-}}
+      OTEL_ENDPOINT: http://otel-collector:4317
+      GATEWAY_EVENT_LOG: /var/log/gateway/events.jsonl
       UI_USERNAME: ${UI_USERNAME:-}
       UI_PASSWORD: ${UI_PASSWORD:-}
-      # Guardrails (containers below, profile "guardrails")
-      PRESIDIO_ANALYZER_API_BASE: ${PRESIDIO_ANALYZER_API_BASE:-http://presidio-analyzer:3000}
-      PRESIDIO_ANONYMIZER_API_BASE: ${PRESIDIO_ANONYMIZER_API_BASE:-http://presidio-anonymizer:3000}
+      PRESIDIO_ANALYZER_API_BASE: http://presidio-analyzer:3000
+      PRESIDIO_ANONYMIZER_API_BASE: http://presidio-anonymizer:3000
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # Start order only, NOT condition: service_healthy. presidio-analyzer takes
-    # ~90s to load its spaCy model, and the guardrails are opt-in per request --
-    # blocking the gateway on a guardrail backend it may never call would trade a
-    # real outage for a hypothetical one.
+    # Native policy fails closed until the mandatory guardrail services respond.
     depends_on:
       - presidio-analyzer
       - presidio-anonymizer
@@ -130,6 +101,24 @@ services:
     logging: *default-logging
     # networks: [infra]
 
+  backup:
+    image: postgres:17-bookworm
+    entrypoint: ["bash", "/ops/backup.sh", "daily"]
+    environment:
+      PGHOST: ${DB_HOST:-host.docker.internal}
+      PGPORT: ${DB_PORT:-5432}
+      PGDATABASE: ${DB_DATABASE:?set the dedicated gateway database}
+      PGSCHEMA: ${DB_SCHEMA:-litellm}
+      PGUSER: ${BACKUP_DB_USER:-${DB_USER}}
+      PGPASSWORD: ${BACKUP_DB_PASSWORD:-${DB_PASSWORD}}
+    volumes:
+      - ./ops/backup:/ops:ro
+      - gateway_backups:/backups
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
+    logging: *default-logging
+
   # ---- Observability: metrics, alerting, dashboards ----
   # Image tags are deliberately conservative pins that are known to exist rather
   # than "newest". Bump them one at a time and confirm the container starts.
@@ -146,7 +135,6 @@ services:
       - ./ops/prometheus/rules:/etc/prometheus/rules:ro
       # Bearer token for /metrics. Gitignored — create before first start:
       #   grep '^LITELLM_MASTER_KEY=' .env | cut -d= -f2- > ops/prometheus/litellm_key
-      - ./ops/prometheus/litellm_key:/etc/prometheus/litellm_key:ro
       - prometheus_data:/prometheus
     ports:
       - "127.0.0.1:9090:9090"
@@ -300,21 +288,9 @@ services:
       - /etc/alloy/config.alloy
     volumes:
       - ./ops/alloy/config.alloy:/etc/alloy/config.alloy:ro
-      # SECURITY: read access to the docker socket exposes every container's
-      # environment, which includes LITELLM_MASTER_KEY and the provider keys. :ro
-      # blocks creating containers but not reading them. Fine on one developer
-      # machine; on a shared host put a socket proxy in front that permits only
-      # GET /containers/json and /containers/*/logs.
-      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # File tail only. A :ro Docker socket still authorizes Docker API writes.
+      - gateway_events:/var/log/gateway:ro
       - alloy_data:/var/lib/alloy/data
-    environment:
-      # Read by sys.env() in config.alloy: which compose project's containers to
-      # ship. Alloy sees EVERY container on the docker host, so without this it
-      # also ingests neighbouring projects — and their whole backlog on first
-      # start, which Loki rejects as too old, failing the batches that carried
-      # the gateway's own lines. Must always have a value: an empty regex on a
-      # `keep` rule matches nothing and Loki just stays silently empty.
-      ALLOY_PROJECT: ${ALLOY_PROJECT:-llm-gateway}
     depends_on:
       - loki
     restart: unless-stopped
@@ -333,14 +309,11 @@ services:
       - caddy_data:/data        # local CA + ACME account; losing it re-issues certs
       - caddy_config:/config
     environment:
-      # Defaults give https://localhost:8443 with Caddy's own CA. For a real
-      # hostname set both in .env and change the published port below.
-      CADDY_SITE: ${CADDY_SITE:-https://localhost:8443}
-      CADDY_TLS: ${CADDY_TLS:-internal}
+      CADDY_SITE: https://llm-gateway.home.arpa:8443
+      CADDY_TLS: internal
     ports:
-      # Loopback while everything is on one machine. For LAN or production:
-      #   "0.0.0.0:443:8443"   (and set CADDY_SITE to the real hostname)
-      - "127.0.0.1:8443:8443"
+      # LAN TLS edge only; administrative surfaces remain loopback.
+      - "0.0.0.0:8443:8443"
     depends_on:
       - litellm
     restart: unless-stopped
@@ -393,6 +366,8 @@ services:
     # networks: [infra]
 
 volumes:
+  gateway_backups:
+  gateway_events:
   prometheus_data:
   alertmanager_data:
   grafana_data:

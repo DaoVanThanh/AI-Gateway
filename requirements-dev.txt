@@ -1,0 +1,5 @@
+-r requirements.txt
+pytest==9.1.1
+jq==1.13.0
+# Native proxy guardrail types imported by the regression tests.
+fastapi==0.146.0

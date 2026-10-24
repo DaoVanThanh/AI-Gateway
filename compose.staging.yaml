@@ -1,0 +1,100 @@
+# Always pass --env-file ops/staging/staging.env and a unique -p project name.
+# This is a separate stack, not an override of docker-compose.yml.
+services:
+  litellm:
+    # Official signature/digest verified; mirror override may use the identical digest.
+    image: ${LITELLM_IMAGE:?set verified image in staging.env}
+    # Schema migration is an explicit pre-start gate; native lifespan is retained.
+    entrypoint: ["python"]
+    command: ["-m", "uvicorn", "gateway_app:app", "--app-dir", "/gateway", "--host", "0.0.0.0", "--port", "4000"]
+    environment:
+      LITELLM_IMAGE: ${LITELLM_IMAGE:?set verified image in staging.env}
+      OTEL_ENDPOINT: http://otel-collector:4317
+      GATEWAY_EVENT_LOG: /var/log/gateway/events.jsonl
+      CONFIG_FILE_PATH: /gateway/config.yaml
+      PRESIDIO_ANALYZER_API_BASE: http://presidio-analyzer:3000
+      PRESIDIO_ANONYMIZER_API_BASE: http://presidio-anonymizer:3000
+      STORE_PROMPTS_IN_SPEND_LOGS: "False"
+      LEGACY_MULTI_INSTANCE_RATE_LIMITING: "false"
+      LITELLM_MODE: PRODUCTION
+      LITELLM_LOG: ERROR
+      LITELLM_MASTER_KEY: sk-staging-local-only-do-not-use-in-production
+      LITELLM_SALT_KEY: staging-local-only-salt-do-not-use-in-production
+      # ${DB_SCHEMA} so a rehearsal can run on production's layout (tables in `litellm`); the stage keeps `public`.
+      DATABASE_URL: postgresql://staging:staging-local-only@postgres:5432/gateway?schema=${DB_SCHEMA:-public}
+      REDIS_URL: redis://redis:6379/2
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      DISABLE_ADMIN_UI: "True"
+      DISABLE_SCHEMA_UPDATE: "true"
+      SEMANTIC_REDIS_URL: redis://redis:6379/0
+      SEMANTIC_OLLAMA_URL: http://host.docker.internal:41434
+    volumes:
+      - ./ops/staging/config.yaml:/gateway/config.yaml:ro
+      - ./src/gateway_hooks.py:/gateway/gateway_hooks.py:ro
+      - ./src/provider_policy.py:/gateway/provider_policy.py:ro
+      - ./src/gateway_app.py:/gateway/gateway_app.py:ro
+      - ./src/gateway_routing.py:/gateway/gateway_routing.py:ro
+      - ./src/gateway_context.py:/gateway/gateway_context.py:ro
+      - ./src/gateway_cache.py:/gateway/gateway_cache.py:ro
+      - ./src/gateway_operations.py:/gateway/gateway_operations.py:ro
+      - ./src/gateway_telemetry.py:/gateway/gateway_telemetry.py:ro
+      - staging_events:/var/log/gateway
+    networks: [default, edge]
+    ports:
+      - "127.0.0.1:${STAGING_GATEWAY_PORT:-4400}:4000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      mock-provider: {condition: service_started}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 90s
+  mock-provider:
+    image: ${LITELLM_IMAGE:?set verified image in staging.env}
+    entrypoint: ["python", "/mock_provider.py"]
+    volumes:
+      - ./ops/staging/mock_provider.py:/mock_provider.py:ro
+  postgres:
+    image: postgres:17-bookworm
+    environment:
+      POSTGRES_USER: staging
+      POSTGRES_PASSWORD: staging-local-only
+      POSTGRES_DB: gateway
+    volumes:
+      - staging_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U staging -d gateway"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  redis:
+    image: redis/redis-stack@sha256:5d5154123426693540ea6c1d9e638eae2bf2024879c839db6fcfdd7717e817c7
+    environment:
+      REDIS_ARGS: --appendonly yes
+    volumes:
+      - staging_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:2.2.362
+    volumes:
+      - ./src/presidio/vn_recognizers.yaml:/etc/presidio/vn_recognizers.yaml:ro
+    environment:
+      RECOGNIZER_REGISTRY_CONF_FILE: /etc/presidio/vn_recognizers.yaml
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:2.2.362
+
+networks:
+  edge: {}
+  default:
+    internal: true
+volumes:
+  staging_events:
+  staging_postgres:
+  staging_redis:

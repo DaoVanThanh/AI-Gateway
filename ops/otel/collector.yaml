@@ -1,197 +1,150 @@
-# OpenTelemetry Collector — the gateway's trace/metric hub.
-#
-# WHY THIS EXISTS
-# /metrics on LiteLLM v1.77.7 is enterprise-gated (see ops/prometheus/prometheus.yml).
-# The "otel" callback is not. It emits spans, and this collector turns those spans
-# into RED metrics with the spanmetrics connector, so Prometheus gets real gateway
-# latency and error-rate series without a licence.
-#
-# LiteLLM also emits OTLP *metrics* directly when
-# LITELLM_OTEL_INTEGRATION_ENABLE_METRICS=true (gen_ai.client.operation.duration,
-# .token.usage, .token.cost). Its metric exporter is gRPC-only and reuses the trace
-# endpoint verbatim, which is why docker-compose.yml sets OTEL_EXPORTER=otlp_grpc
-# rather than otlp_http: with the http exporter the endpoint carries a /v1/traces
-# path and the gRPC metric exporter posts into it and fails silently.
-#
-# PIPELINE
-#   litellm --OTLP/gRPC--> otlp receiver
-#       traces  -> memory_limiter -> attributes/scrub -> batch -> tempo + spanmetrics
-#       metrics -> memory_limiter -> batch -> prometheus exporter (:8889, scraped)
-#
-# Everything is local; nothing leaves the host.
-
 receivers:
   otlp:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
-      # Kept open so an application can send its own spans through the same
-      # collector and share a trace with the gateway call it made.
       http:
         endpoint: 0.0.0.0:4318
-
 processors:
-  # First in every pipeline. Without it a burst of spans is an OOM kill, and a
-  # collector that dies takes the traces with it silently.
   memory_limiter:
     check_interval: 5s
     limit_mib: 400
     spike_limit_mib: 100
-
-  # DROPS THE SPAN THAT CARRIES THE PROVIDER PAYLOAD.
-  #
-  # LiteLLM emits a child span named raw_gen_ai_request holding the literal
-  # request and response bodies, namespaced by provider:
-  #   llm.nvidia_nim.messages   <- the full prompt
-  #   llm.nvidia_nim.choices    <- the full completion
-  # The provider name is part of the key, so no fixed list of attribute names
-  # catches it — adding a provider adds a new key. Measured on a real trace on
-  # 2026-08-01, after an earlier version of this file scrubbed only gen_ai.* and
-  # left every prompt sitting in Tempo.
-  #
-  # Dropping the whole span is the complete fix rather than a blocklist the next
-  # provider defeats. Nothing that matters is lost: model, token counts,
-  # finish_reason, response id and duration are all on the parent litellm_request
-  # span. To inspect a raw payload, use LangSmith — scoped to people who are
-  # supposed to see prompts.
-  filter/raw_payload:
-    error_mode: ignore
+  filter/metadata:
+    error_mode: propagate
     traces:
       span:
-        - 'name == "raw_gen_ai_request"'
-
-  # Second line of defence, for spans other than the one dropped above.
-  # Verified against the pinned build:
-  #   docker compose exec litellm python -c \
-  #     "from litellm.proxy._types import SpanAttributes as A; print(A.LLM_PROMPTS.value, A.LLM_COMPLETIONS.value)"
-  # Traces are kept for 7 days and are visible to anyone with Grafana access, so
-  # the request bodies must not be in them. finish_reason is kept: it is the one
-  # completion field that is useful for debugging and carries no user text.
-  #
-  # This scrubs SPAN attributes. Span *events* (gen_ai.content.prompt) also carry
-  # prompts, but only when LITELLM_OTEL_INTEGRATION_ENABLE_EVENTS=true — which is
-  # why compose leaves that off. Turning events on means adding an event-aware
-  # processor here first.
-  attributes/scrub:
-    actions:
-      - pattern: ^gen_ai\.prompt(\.|$)
-        action: delete
-      - pattern: ^gen_ai\.completion\.\d+\.(content|role|function_call)(\.|$)
-        action: delete
-      - pattern: ^gen_ai\.completion$
-        action: delete
-      # Provider-namespaced payload, in case it appears on a span the filter
-      # above does not drop. llm.is_streaming / llm.request.type / llm.usage.*
-      # are deliberately NOT matched — two-segment keys, no payload in them.
-      - pattern: ^llm\.[^.]+\.(messages|choices|input|prompt|contents|tools|tool_choice|prompt_token_ids|extra_body)$
-        action: delete
-      # Belt and braces for the generic names other instrumentations use.
-      - pattern: ^(input|output|input\.value|output\.value)$
-        action: delete
-      - pattern: ^llm\.(prompts|completions)(\.|$)
-        action: delete
-      # Caller identity. Not prompt text, but not something a trace store needs
-      # either: custom headers can carry an Authorization value, and the key hash
-      # plus user email together identify the caller. Team id and alias are kept
-      # — they are the useful grouping and are not secret.
-      - pattern: ^metadata\.(requester_ip_address|requester_custom_headers|requester_metadata|spend_logs_metadata|user_api_key_hash|user_api_key_user_email)$
-        action: delete
-      # The SAME fields appear UNPREFIXED on the batch_write_to_db span, which is
-      # a different code path in LiteLLM. Measured 2026-08-01: scrubbing only the
-      # metadata.* form left user_api_key_hash and the request headers in Tempo.
-      # `headers` does not carry authorization on this version — LiteLLM strips it
-      # before recording — but nothing guarantees the next version does, and the
-      # attribute is worthless for debugging either way.
-      # previous_models is deliberately KEPT: it holds the exception from each
-      # failed attempt and is the single most useful attribute for answering
-      # "why did this fall back".
-      - pattern: ^(headers|requester_ip_address|requester_metadata|user_api_key|user_api_key_hash|user_api_key_metadata|user_api_key_user_email|hidden_params|litellm_parent_otel_span)$
-        action: delete
-
+      - name != "litellm_request" and name != "gateway_request"
+      - Len(links) > 0
+      spanevent:
+      - 'true'
+    metrics:
+      metric:
+      - not IsMatch(name, "^(gateway_(cost|response_tokens|billable_tokens|duration)|traces[.]span[.]metrics[.].*)$")
+  transform/metadata:
+    error_mode: propagate
+    trace_statements:
+    - context: resource
+      statements:
+      - keep_keys(attributes, ["service.name"])
+      - set(attributes["service.name"], "llm-gateway")
+    - context: scope
+      statements:
+      - keep_keys(attributes, [])
+      - set(name, "gateway.metadata")
+      - set(version, "")
+    - context: span
+      statements:
+      - keep_keys(attributes, ["gateway.provider", "gateway.kind", "gateway.cache",
+        "gateway.policy", "gateway.outcome", "gateway.reason"])
+      - set(status.message, "")
+      - set(attributes["gateway.provider"], "unknown") where attributes["gateway.provider"]
+        != nil and not IsMatch(attributes["gateway.provider"], "^(anthropic|gemini|nvidia_nim|ollama|openai|openrouter|unknown)$")
+      - set(attributes["gateway.kind"], "unknown") where attributes["gateway.kind"]
+        != nil and not IsMatch(attributes["gateway.kind"], "^(classifier|generation|guardrail|request)$")
+      - set(attributes["gateway.cache"], "unknown") where attributes["gateway.cache"]
+        != nil and not IsMatch(attributes["gateway.cache"], "^(exact|l1|l2|miss|native|semantic)$")
+      - set(attributes["gateway.policy"], "unknown") where attributes["gateway.policy"]
+        != nil and not IsMatch(attributes["gateway.policy"], "^(standard|strict|unknown)$")
+      - set(attributes["gateway.outcome"], "unknown") where attributes["gateway.outcome"]
+        != nil and not IsMatch(attributes["gateway.outcome"], "^(failure|success)$")
+      - set(attributes["gateway.reason"], "unknown") where attributes["gateway.reason"]
+        != nil and not IsMatch(attributes["gateway.reason"], "^(content_blocked|default_model_fallback|explicit|fallback|llm_classifier|scanner_unavailable|unknown)$")
+    metric_statements:
+    - context: resource
+      statements:
+      - keep_keys(attributes, ["service.name"])
+      - set(attributes["service.name"], "llm-gateway")
+    - context: scope
+      statements:
+      - keep_keys(attributes, [])
+      - set(name, "gateway.metadata")
+      - set(version, "")
+    - context: datapoint
+      statements:
+      - keep_keys(attributes, ["gateway.provider", "gateway.kind", "gateway.cache",
+        "gateway.policy", "gateway.outcome", "gateway.reason", "service.name", "span.name",
+        "span.kind", "status.code"])
+      - set(attributes["gateway.provider"], "unknown") where attributes["gateway.provider"]
+        != nil and not IsMatch(attributes["gateway.provider"], "^(anthropic|gemini|nvidia_nim|ollama|openai|openrouter|unknown)$")
+      - set(attributes["gateway.kind"], "unknown") where attributes["gateway.kind"]
+        != nil and not IsMatch(attributes["gateway.kind"], "^(classifier|generation|guardrail|request)$")
+      - set(attributes["gateway.cache"], "unknown") where attributes["gateway.cache"]
+        != nil and not IsMatch(attributes["gateway.cache"], "^(exact|l1|l2|miss|native|semantic)$")
+      - set(attributes["gateway.policy"], "unknown") where attributes["gateway.policy"]
+        != nil and not IsMatch(attributes["gateway.policy"], "^(standard|strict|unknown)$")
+      - set(attributes["gateway.outcome"], "unknown") where attributes["gateway.outcome"]
+        != nil and not IsMatch(attributes["gateway.outcome"], "^(failure|success)$")
+      - set(attributes["gateway.reason"], "unknown") where attributes["gateway.reason"]
+        != nil and not IsMatch(attributes["gateway.reason"], "^(content_blocked|default_model_fallback|explicit|fallback|llm_classifier|scanner_unavailable|unknown)$")
   batch:
     timeout: 5s
     send_batch_size: 512
-    send_batch_max_size: 1024
-
 connectors:
-  # Spans in, RED metrics out. This is the free replacement for LiteLLM's
-  # enterprise /metrics endpoint.
-  #
-  # Dimensions are deliberately few. Every dimension multiplies the series count,
-  # and a label whose value is a user id or a prompt hash turns Prometheus into a
-  # memory leak. Keep only labels with a bounded set of values.
   span_metrics:
     histogram:
       explicit:
-        buckets: [100ms, 250ms, 500ms, 1s, 2s, 5s, 10s, 20s, 30s, 60s]
+        buckets:
+        - 100ms
+        - 250ms
+        - 500ms
+        - 1s
+        - 2s
+        - 5s
+        - 10s
+        - 30s
+        - 60s
     dimensions:
-      # Filled in from a real span — see the DIMENSIONS note at the bottom of this
-      # file before adding more. A dimension that does not exist on the span is
-      # not an error; it just produces an empty label, which reads as "no data".
-      - name: gen_ai.request.model
-      - name: gen_ai.system
-      - name: llm.model_name
-    exclude_dimensions: []
-    metrics_flush_interval: 15s
-    # Span status ERROR becomes status_code="STATUS_CODE_ERROR" on the calls
-    # counter — that is what the HighFailureRate alert divides by.
+    - name: gateway.provider
+    - name: gateway.kind
+    - name: gateway.cache
+    - name: gateway.policy
+    - name: gateway.outcome
+    - name: gateway.reason
+    metrics_flush_interval: 5s
     exemplars:
       enabled: false
-
 exporters:
   otlp_grpc/tempo:
     endpoint: tempo:4317
     tls:
-      insecure: true          # same docker network, no TLS needed
-    retry_on_failure:
-      enabled: true
-    sending_queue:
-      enabled: true
-      queue_size: 1000
-
+      insecure: true
   prometheus:
     endpoint: 0.0.0.0:8889
-    # Off on purpose: resource attributes include service.instance.id, which is a
-    # new value on every restart and would leave a dead series behind each time.
     resource_to_telemetry_conversion:
       enabled: false
     enable_open_metrics: true
-
-  # Uncomment temporarily to print spans to the collector log — the way to find
-  # real attribute names for the dimensions above:
-  #   docker compose logs -f otel-collector
-  # debug:
-  #   verbosity: detailed
-
 service:
   telemetry:
     logs:
       level: warn
     metrics:
-      # The collector's own health, scraped by Prometheus as job "otel-collector".
-      # A collector dropping spans reports it here and nowhere else.
-      level: normal
       readers:
-        - pull:
-            exporter:
-              prometheus:
-                host: 0.0.0.0
-                port: 8888
+      - pull:
+          exporter:
+            prometheus:
+              host: 0.0.0.0
+              port: 8888
   pipelines:
     traces:
-      receivers: [otlp]
-      processors: [memory_limiter, filter/raw_payload, attributes/scrub, batch]
-      exporters: [otlp_grpc/tempo, span_metrics]
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/metadata
+      - transform/metadata
+      - batch
+      exporters:
+      - otlp_grpc/tempo
+      - span_metrics
     metrics:
-      receivers: [otlp, span_metrics]
-      processors: [memory_limiter, batch]
-      exporters: [prometheus]
-
-# DIMENSIONS — how to add one safely
-#   1. uncomment the debug exporter and add it to the traces pipeline
-#   2. docker compose up -d --force-recreate otel-collector
-#   3. send one request through the gateway, then read the span attributes:
-#        docker compose logs otel-collector | grep -A3 '^Attributes'
-#   4. add the attribute name here, re-create, and confirm the label appears:
-#        curl -s localhost:8889/metrics | grep traces_span_metrics_calls_total | head
-#   5. put the debug exporter back behind a comment
+      receivers:
+      - otlp
+      - span_metrics
+      processors:
+      - memory_limiter
+      - filter/metadata
+      - transform/metadata
+      - batch
+      exporters:
+      - prometheus

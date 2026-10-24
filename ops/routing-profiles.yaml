@@ -1,0 +1,13 @@
+# Apply one profile to router_settings; never combine strategies.
+usage-based-routing-v2:
+  routing_strategy: usage-based-routing-v2
+  routing_strategy_args: {ttl: 60}
+simple-shuffle:
+  routing_strategy: simple-shuffle
+least-busy:
+  routing_strategy: least-busy
+latency-based-routing:
+  routing_strategy: latency-based-routing
+  routing_strategy_args: {ttl: 60}
+cost-based-routing:
+  routing_strategy: cost-based-routing

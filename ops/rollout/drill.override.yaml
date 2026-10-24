@@ -1,0 +1,23 @@
+# Rehearsal clone of the staging topology under its own compose project, so the
+# cutover tooling can be exercised destructively (stop gateway, restore, swap)
+# without touching gateway-upgrade-stage, which parallel work streams share.
+# Fake credentials only; same files, same image, its own volumes and networks.
+#   STAGING_GATEWAY_PORT=4410 docker compose --env-file ops/staging/staging.env \
+#     -f compose.staging.yaml -f compose.staging-ops.yaml -f ops/rollout/drill.override.yaml \
+#     -p gateway-rollout-drill up -d postgres redis mock-provider presidio-analyzer presidio-anonymizer
+services:
+  litellm:
+    volumes: !override
+      - ./ops/rollout/drill.config.yaml:/gateway/config.yaml:ro
+      - ./src/gateway_hooks.py:/gateway/gateway_hooks.py:ro
+      - ./src/provider_policy.py:/gateway/provider_policy.py:ro
+      - ./src/gateway_app.py:/gateway/gateway_app.py:ro
+      - ./src/gateway_routing.py:/gateway/gateway_routing.py:ro
+      - ./src/gateway_context.py:/gateway/gateway_context.py:ro
+      - ./src/gateway_cache.py:/gateway/gateway_cache.py:ro
+      - ./src/gateway_operations.py:/gateway/gateway_operations.py:ro
+      - ./src/gateway_telemetry.py:/gateway/gateway_telemetry.py:ro
+      - staging_events:/var/log/gateway
+  caddy:
+    ports: !override
+      - "127.0.0.1:${DRILL_EDGE_PORT:-14453}:8443"

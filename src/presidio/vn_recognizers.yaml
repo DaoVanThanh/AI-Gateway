@@ -13,13 +13,18 @@
 #     -d '{"text":"CCCD cua toi la 001234567890","language":"en"}' | jq
 # An empty result means built-ins only.
 #
-# Entities listed here must ALSO appear in pii_entities_config in src/config.yaml,
-# otherwise they are detected and then ignored.
+# Entities listed here must ALSO appear in pii_entities_config in src/config.yaml.
+# That config becomes the `entities` field of the analyze request, and the analyzer
+# only looks for what it is asked for, so an entity missing there is never detected.
+# Nothing downstream filters by it either: LiteLLM anonymizes whatever comes back.
 #
 # supported_language is "en": the container ships the English spaCy model. These
 # recognizers are pure regex plus context words, so they work on Vietnamese text
-# regardless — but PERSON detection on Vietnamese names stays weak until a
-# Vietnamese NLP model is added. Do not assume names are masked.
+# regardless. PERSON is a different matter: that model scored ordinary Vietnamese
+# words as PERSON at 0.85, the same confidence it gave a real name, so on
+# 2026-10-24 it was dropped from pii_entities_config and is no longer asked for.
+# Names are not masked at all now. Putting it back means adding a Vietnamese NLP
+# model here first; see docs/upgrade-acceptance.md.
 
 # This file REPLACES Presidio's whole recognizer registry, it does not extend it.
 # A first version listed only the three custom recognizers: the worker crashed with

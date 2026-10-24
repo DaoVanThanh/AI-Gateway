@@ -15,10 +15,9 @@ Replaces the hand-pasted curl calls in README. Two things it removes:
    so it cannot drift from src/config.yaml.
 2. No record of who has what outside the database.
 
-Keys are create-only on purpose. LiteLLM returns the plaintext once, at creation,
-and stores only a hash — there is nothing to reconcile afterwards. An existing
-key_alias is reported and left untouched. To rotate: POST /key/delete (or use the
-Admin UI), then re-run.
+Existing keys retain their limits and expiry. An explicit reconcile_existing
+entry can attach an existing key to its team and narrow its model permissions;
+it never rotates a key or broadens an existing allowlist.
 
 Only stdlib plus pyyaml, so it runs anywhere the gateway does.
 """
@@ -31,6 +30,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import urlencode
 from pathlib import Path
 
 import yaml
@@ -40,7 +40,10 @@ TEAMS_FILE = REPO_ROOT / "src" / "teams.yaml"
 KEY_DIR = REPO_ROOT / "secrets" / "keys"
 
 TEAM_FIELDS = ("max_budget", "budget_duration", "rpm_limit", "tpm_limit")
-KEY_FIELDS = ("rpm_limit", "tpm_limit", "max_budget", "budget_duration", "duration")
+# allowed_routes is what makes a read-only key read-only: a key restricted to /spend/logs cannot reach /v1/*
+# whatever models it inherits from its team.
+KEY_FIELDS = ("rpm_limit", "tpm_limit", "max_budget", "budget_duration", "duration", "allowed_routes")
+POLICY_VALUES = {"guardrail_policy": ("standard", "strict"), "cache_mode": ("exact", "semantic")}
 
 
 class GatewayError(RuntimeError):
@@ -108,10 +111,16 @@ def available_groups(base: str, key: str, never_grant: set[str]) -> list[str]:
     return sorted(n for n in names if n not in never_grant and is_business_alias(n))
 
 
-def resolve_models(spec_aliases, catalogue: list[str], never_grant: set[str]) -> tuple[list[str], list[str]]:
-    """Expand a team's `aliases` into an allowlist. Returns (models, warnings)."""
+def resolve_models(spec_aliases, catalogue: list[str], never_grant: set[str],
+                   wildcard_excludes: set[str] = frozenset()) -> tuple[list[str], list[str]]:
+    """Expand a team's `aliases` into an allowlist. Returns (models, warnings).
+
+    `never_grant` is absolute: no team may call those, however they are named. `wildcard_excludes` is narrower and
+    is the one an alias belonging to a single client wants -- "*" does not pick it up, but a team that names it gets
+    it. Putting such an alias in never_grant instead silently grants the naming team nothing, which looks from the
+    client side like a gateway that serves no models at all."""
     if spec_aliases in (None, "*", ["*"]):
-        return catalogue, []
+        return [alias for alias in catalogue if alias not in wildcard_excludes], []
     warnings = []
     models, blocked = [], []
     for alias in spec_aliases:
@@ -142,6 +151,61 @@ def team_drift(existing: dict, spec: dict, models: list[str]) -> dict:
             changes[field] = want
     if sorted(existing.get("models") or []) != models:
         changes["models"] = models
+    metadata = dict(existing.get("metadata") or {})
+    metadata.update(team_policy(spec))
+    if metadata != (existing.get("metadata") or {}):
+        changes["metadata"] = metadata
+    return changes
+
+
+def team_policy(spec: dict) -> dict:
+    policy = {field: spec.get(field, choices[0]) for field, choices in POLICY_VALUES.items()}
+    for field, value in policy.items():
+        if value not in POLICY_VALUES[field]:
+            raise ValueError(f"{field} must be one of {', '.join(POLICY_VALUES[field])}")
+    return policy
+
+
+def existing_keys(base: str, master: str) -> dict[str, dict]:
+    """Read every full key object, including keys that have no team yet."""
+    keys = {}
+    page = 1
+    while True:
+        query = urlencode({"page": page, "size": 100, "return_full_object": "true"})
+        reply = call(base, master, f"/key/list?{query}")
+        rows = _rows(reply, "keys", "data")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise GatewayError("/key/list did not return full key objects")
+            alias = row.get("key_alias")
+            if alias:
+                if alias in keys and keys[alias].get("token") != row.get("token"):
+                    raise GatewayError(f"ambiguous existing key_alias {alias!r}; refusing to reconcile")
+                keys[alias] = row
+        total_pages = reply.get("total_pages") if isinstance(reply, dict) else None
+        if total_pages is not None:
+            if page >= int(total_pages):
+                break
+        elif len(rows) < 100:
+            break
+        if not rows:
+            raise GatewayError("/key/list pagination ended before its reported total_pages")
+        page += 1
+    return keys
+
+
+def key_reconciliation(existing: dict, team_id: str, models: list[str] | None) -> dict:
+    """Only ownership and narrower permissions may change; never reset spend/expiry."""
+    changes = {}
+    if existing.get("team_id") != team_id:
+        changes["team_id"] = team_id
+    if models is not None:
+        current = existing.get("models") or []
+        narrowed = sorted(set(models) & set(current)) if current else models
+        if not narrowed:
+            raise GatewayError("existing key has no permitted models in the requested allowlist")
+        if sorted(current) != narrowed:
+            changes["models"] = narrowed
     return changes
 
 
@@ -159,9 +223,16 @@ def main() -> int:
 
     spec = yaml.safe_load(Path(args.file).read_text(encoding="utf-8")) or {}
     never_grant = set(spec.get("never_grant") or [])
+    wildcard_excludes = set(spec.get("wildcard_excludes") or [])
     teams = spec.get("teams") or []
     if not teams:
         print(f"No teams declared in {args.file}.", file=sys.stderr)
+        return 2
+    try:
+        for team in teams:
+            team_policy(team)
+    except ValueError as exc:
+        print(f"Invalid team policy: {exc}", file=sys.stderr)
         return 2
 
     catalogue = available_groups(base, master, never_grant)
@@ -169,6 +240,8 @@ def main() -> int:
     print(f"callable groups: {', '.join(catalogue) or '(none)'}")
     if never_grant:
         print(f"never granted:   {', '.join(sorted(never_grant))}")
+    if wildcard_excludes:
+        print(f'not in "*":      {", ".join(sorted(wildcard_excludes))}')
     print()
 
     live = {
@@ -176,6 +249,7 @@ def main() -> int:
         for t in _rows(call(base, master, "/team/list"), "teams", "data")
         if isinstance(t, dict)
     }
+    known = existing_keys(base, master)
     planned = applied = 0
 
     for team in teams:
@@ -184,7 +258,7 @@ def main() -> int:
             print("skipping a team with no team_alias", file=sys.stderr)
             continue
 
-        models, warnings = resolve_models(team.get("aliases"), catalogue, never_grant)
+        models, warnings = resolve_models(team.get("aliases"), catalogue, never_grant, wildcard_excludes)
         for w in warnings:
             print(f"  WARNING [{alias}] {w}", file=sys.stderr)
 
@@ -197,7 +271,7 @@ def main() -> int:
                     print(f"   {f}: {team[f]}")
             planned += 1
             if not args.dry_run:
-                payload = {"team_alias": alias, "models": models}
+                payload = {"team_alias": alias, "models": models, "metadata": team_policy(team)}
                 payload.update({f: team[f] for f in TEAM_FIELDS if team.get(f) is not None})
                 existing = call(base, master, "/team/new", payload)
                 applied += 1
@@ -220,24 +294,42 @@ def main() -> int:
                 print("   (keys deferred: team does not exist yet)")
             continue
 
-        known = {
-            k.get("key_alias")
-            for k in _rows(call(base, master, f"/key/list?team_id={team_id}"), "keys", "data")
-            if isinstance(k, dict)
-        }
         for key_spec in team.get("keys") or []:
             key_alias = key_spec.get("key_alias")
             if not key_alias:
                 print(f"  skipping a key of {alias} with no key_alias", file=sys.stderr)
                 continue
+            key_models = None
+            if "aliases" in key_spec:
+                key_models, key_warnings = resolve_models(key_spec["aliases"], catalogue, never_grant, wildcard_excludes)
+                if key_warnings or not key_models or not set(key_models) <= set(models):
+                    raise GatewayError(f"key {key_alias!r} must specify permitted team aliases")
             if key_alias in known:
-                print(f"OK     key  {key_alias} exists (create-only; delete it to rotate)")
+                current = known[key_alias]
+                if key_spec.get("reconcile_existing"):
+                    changes = key_reconciliation(current, team_id, key_models)
+                    if changes:
+                        print(f"UPDATE key  {key_alias} (team/allowlist only; limits and expiry retained)")
+                        planned += 1
+                        if not args.dry_run:
+                            token = current.get("token") or current.get("key")
+                            if not token:
+                                raise GatewayError(f"no identifier for existing key {key_alias!r}")
+                            call(base, master, "/key/update", {"key": token, **changes})
+                            current.update(changes)
+                            applied += 1
+                        continue
+                elif current.get("team_id") not in (None, team_id):
+                    raise GatewayError(f"key {key_alias!r} belongs to another team; reconciliation is not enabled")
+                print(f"OK     key  {key_alias} exists (limits and expiry retained)")
                 continue
             print(f"CREATE key  {key_alias}")
             planned += 1
             if args.dry_run:
                 continue
             payload = {"team_id": team_id, "key_alias": key_alias}
+            if key_models is not None:
+                payload["models"] = key_models
             payload.update({f: key_spec[f] for f in KEY_FIELDS if key_spec.get(f) is not None})
             reply = call(base, master, "/key/generate", payload)
             secret = reply.get("key")
@@ -249,6 +341,7 @@ def main() -> int:
             out.write_text(secret + "\n", encoding="utf-8")
             # Deliberately prints the path, never the value.
             print(f"   written to {out.relative_to(REPO_ROOT)} (gitignored)")
+            known[key_alias] = {**payload, "token": reply.get("token") or secret}
             applied += 1
 
     print()

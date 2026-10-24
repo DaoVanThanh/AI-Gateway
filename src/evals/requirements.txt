@@ -1,3 +1,0 @@
-# deps for run_experiments.py (eval harness only — gateway itself needs no python deps)
-langsmith>=0.2
-openai>=1.60

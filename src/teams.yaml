@@ -12,29 +12,65 @@
 # budget_duration / duration are relative windows ("30d", "90d", "24h"), never
 # absolute dates -- LiteLLM resets the counter each window.
 #
-# Budgets in USD only bite once deployments declare real per-token pricing. While
-# every input_cost_per_token is 0.0, spend stays $0 and max_budget never fires;
-# rpm_limit / tpm_limit are the limits actually doing work today. See the PRICING
-# RULE comment in src/config.yaml.
+# Budgets in USD require resolved per-token prices on paid deployments; the
+# pricing guard in src/smoke.sh checks this. Free/local deployments cost zero.
 
 teams:
   - team_alias: default-team
     # "*" = every business alias the gateway exposes, minus never_grant below.
     # List names explicitly to narrow it.
     aliases: ["*"]
+    # Trusted server policy; clients cannot opt out or enable semantic caching.
+    guardrail_policy: standard  # standard | strict
+    cache_mode: exact           # exact | semantic (administrator opt-in)
     max_budget: 50
     budget_duration: 30d
     rpm_limit: 60
     tpm_limit: 400000
     keys:
-      # Keys are create-only: the plaintext is returned once, at creation. An
-      # existing key_alias is reported and left alone -- to rotate, delete it in
-      # the Admin UI (or POST /key/delete) and re-run.
+      # Plaintext is returned once at creation. Existing limits and expiry are
+      # retained; reconcile_existing explicitly allows ownership/allowlist updates.
       - key_alias: default-team-prod
         rpm_limit: 30
         tpm_limit: 200000
         max_budget: 25
         budget_duration: 30d
+        duration: 90d
+      # Attach the pre-existing RAG key without rotating it or resetting limits,
+      # spend or expiry. Explicit key permissions remain embed.default only.
+      - key_alias: rag-dev-embed
+        aliases: [embed.default]
+        reconcile_existing: true
+
+  # The RAG academic assistant (milestone 2.6). Only chat.*; the worker key's budget is a backstop behind the
+  # provider account cap, not the limit anyone plans to reach. The spend key reads its own rows and nothing else,
+  # so RAG can reconcile a charge without holding a key that can spend.
+  - team_alias: rag-academic-assistant
+    aliases: [chat.fast, chat.critic, chat.strong]
+    guardrail_policy: standard
+    cache_mode: exact
+    # Sized on the RAG side's measured 2026-10-23 pass, not on a guess: 307 settled calls,
+    # total tokens p50 1133 / p95 2309 / max 2705, $0.617 for 82 runs ($0.0075 a run).
+    # The rate limits buy burst tolerance -- rpm 60 is far above what the budget sustains --
+    # and tpm is sized on max rather than p95, since p95 429s on a burst of large calls.
+    # The budget is the real throughput control: $200 per 30d is ~890 runs a day, about 29
+    # users at the 30-questions-a-day allowance. Owner's decision of 2026-10-24.
+    max_budget: 200
+    budget_duration: 30d
+    rpm_limit: 90
+    tpm_limit: 250000
+    keys:
+      - key_alias: ai-orchestrator-worker
+        # Every RAG user shares this one key, so its own caps bound the whole system.
+        # Kept below the team's so a second key can be added without raising the team.
+        rpm_limit: 60
+        tpm_limit: 175000
+        max_budget: 200
+        budget_duration: 30d
+        duration: 90d
+      - key_alias: ai-orchestrator-spend-read
+        # No budget: allowed_routes is the control, and a key that cannot reach /v1/* cannot spend.
+        allowed_routes: ["/spend/logs"]
         duration: 90d
 
   # Template for the next team. `aliases` narrower than "*" is the point of
@@ -57,3 +93,11 @@ teams:
 never_grant:
   - fallback-probe
   - fallback-probe-fb1
+
+# Excluded from `aliases: ["*"]`, but granted to a team that names them. RAG's chat aliases bill to the academic
+# assistant's budget, so no other team should inherit them by wildcard -- and never_grant is the wrong tool for
+# that, because it would also refuse the team that asks for them by name.
+wildcard_excludes:
+  - chat.fast
+  - chat.critic
+  - chat.strong

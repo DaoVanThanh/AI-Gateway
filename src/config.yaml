@@ -16,6 +16,121 @@
 # Phases (see README.md): sections marked "Phase 5"/"Phase 6" stay commented until enabled.
 
 model_list:
+  # Clients choose their model explicitly: there is no classifier and no `auto` alias.
+  # The routing code remains in gateway_routing for the business-alias fallbacks.
+  # Optional Gemini remains available; the active profile needs only the Anthropic key.
+  # Verified 2026-10-20: https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+  - model_name: sonnet
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      timeout: 120
+      stream_timeout: 30
+    model_info:
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+      cache_creation_input_token_cost: 0.0000025
+      cache_creation_input_token_cost_above_1hr: 0.000004
+      cache_read_input_token_cost: 0.0000001
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+  # Official provider aliases, deliberately outside legacy provider fallback groups.
+  # Verified 2026-10-19: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+  - model_name: claude
+    litellm_params:
+      model: anthropic/claude-haiku-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      timeout: 120
+      stream_timeout: 30
+    model_info:
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000005
+      input_cost_per_token_above_100k_tokens: 0.0000005
+      output_cost_per_token_above_100k_tokens: 0.0000025
+      cache_creation_input_token_cost: 0.000000125
+      cache_creation_input_token_cost_above_1hr: 0.0000002
+      cache_read_input_token_cost: 0.00000001
+      cache_creation_input_token_cost_above_100k_tokens: 0.000000625
+      cache_creation_input_token_cost_above_1hr_above_100k_tokens: 0.000001
+      cache_read_input_token_cost_above_100k_tokens: 0.00000005
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+
+  # https://ai.google.dev/gemini-api/docs/latest-model (verified 2026-10-19).
+  # Introductory rates expire 2026-12-31; provider_policy blocks stale pricing.
+  # RAG's chat aliases, added 2026-10-22 for the academic assistant. One deployment each, straight to Anthropic with
+  # the base named so a client can pin the provider from x-litellm-model-api-base. No fallback list names them and
+  # num_retries/cooldown_time are zero, so one request is at most one upstream call: RAG holds its own budget
+  # reservation per attempt and cannot reconcile a call it never asked for. Prices sit in model_info, not in
+  # litellm_params, because a price in litellm_params is re-registered without its rates by a /v1/completions call
+  # and every later /v1/responses on that deployment then bills zero (the xfail in tests/test_acceptance_endpoints.py).
+  - model_name: chat.fast
+    litellm_params:
+      model: anthropic/claude-haiku-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      api_base: https://api.anthropic.com
+      timeout: 120
+      stream_timeout: 30
+      num_retries: 0
+      cooldown_time: 0
+    model_info:
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000005
+      input_cost_per_token_above_100k_tokens: 0.0000005
+      output_cost_per_token_above_100k_tokens: 0.0000025
+      cache_creation_input_token_cost: 0.000000125
+      cache_creation_input_token_cost_above_1hr: 0.0000002
+      cache_read_input_token_cost: 0.00000001
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+  - model_name: chat.critic
+    litellm_params:
+      model: anthropic/claude-haiku-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      api_base: https://api.anthropic.com
+      timeout: 120
+      stream_timeout: 30
+      num_retries: 0
+      cooldown_time: 0
+    model_info:
+      input_cost_per_token: 0.0000001
+      output_cost_per_token: 0.0000005
+      input_cost_per_token_above_100k_tokens: 0.0000005
+      output_cost_per_token_above_100k_tokens: 0.0000025
+      cache_creation_input_token_cost: 0.000000125
+      cache_creation_input_token_cost_above_1hr: 0.0000002
+      cache_read_input_token_cost: 0.00000001
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+  - model_name: chat.strong
+    litellm_params:
+      model: anthropic/claude-sonnet-5-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+      api_base: https://api.anthropic.com
+      timeout: 120
+      stream_timeout: 30
+      num_retries: 0
+      cooldown_time: 0
+    model_info:
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+      cache_creation_input_token_cost: 0.0000025
+      cache_creation_input_token_cost_above_1hr: 0.000004
+      cache_read_input_token_cost: 0.0000001
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
+  - model_name: gemini
+    litellm_params:
+      model: gemini/gemini-3.8-flash
+      api_key: os.environ/GEMINI_API_KEY
+      timeout: 120
+      stream_timeout: 30
+    model_info:
+      input_cost_per_token: 0.00000075
+      output_cost_per_token: 0.00000375
+      cache_read_input_token_cost: 0.000000075
+      max_input_tokens: 1048576
+      max_output_tokens: 65536
   # ---------------- supervisor: openrouter (preferred) + nvidia ----------------
   # Two deployments under ONE model_name is what produces load balancing. The old
   # layout put the second provider in a separate supervisor-fb1 group, so every
@@ -38,12 +153,8 @@ model_list:
 
   - model_name: supervisor
     litellm_params:
-      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
-      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
-      # picked by calling it through the gateway on 2026-08-01: chat 200 and
-      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
-      # tool_calls, which would silently break the supervisor alias).
-      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
+      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
+      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.2
       weight: 1
@@ -74,12 +185,8 @@ model_list:
   # ---------------- worker: nvidia (preferred) + openrouter ----------------
   - model_name: worker
     litellm_params:
-      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
-      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
-      # picked by calling it through the gateway on 2026-08-01: chat 200 and
-      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
-      # tool_calls, which would silently break the supervisor alias).
-      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
+      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
+      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.3
       weight: 3
@@ -106,12 +213,8 @@ model_list:
   # ---------------- router: nvidia (preferred) + openrouter (temp 0, max_tokens 512, cached) ----------------
   - model_name: router
     litellm_params:
-      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
-      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
-      # picked by calling it through the gateway on 2026-08-01: chat 200 and
-      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
-      # tool_calls, which would silently break the supervisor alias).
-      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
+      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
+      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       max_tokens: 512
@@ -153,12 +256,8 @@ model_list:
 
   - model_name: summarizer
     litellm_params:
-      # qwen/qwen3.5-122b-a10b hit end-of-life on NIM 2026-07-20 and returns HTTP
-      # 410 Gone; no qwen model is listed on NIM any more. This replacement was
-      # picked by calling it through the gateway on 2026-08-01: chat 200 and
-      # tool_calls confirmed (llama-3.1-nemotron-70b answers but does NOT emit
-      # tool_calls, which would silently break the supervisor alias).
-      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
+      # NVIDIA public catalog replacement (2026-10-19); live contract test is gated.
+      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       weight: 1
@@ -224,6 +323,22 @@ model_list:
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
+  # embed.default: the alias the RAG project calls (its ADR 0009). Self-hosted bge-m3 on
+  # the Ollama container of the RAG compose profile `models`, published on host
+  # 127.0.0.1:41434 and reached here via host.docker.internal. Local model, so the
+  # 0.0 pricing is real, not the D1 copy-paste defect; smoke.sh exempts ^ollama/.
+  # Local preflight 2026-10-19 verified BGE-M3 digest below and 1024 dimensions.
+  - model_name: embed.default
+    litellm_params:
+      model: ollama/bge-m3
+      api_base: http://host.docker.internal:41434
+      timeout: 30
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+    model_info:
+      cache_revision: 7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab
+
   # ---------------- wildcard passthrough ----------------
   # This is what makes "one OpenAI-shaped API for 100+ providers" true here:
   # openrouter is itself an aggregator, so a single key reaches hundreds of models
@@ -265,7 +380,7 @@ model_list:
 
   - model_name: fallback-probe-fb1
     litellm_params:
-      model: nvidia_nim/nvidia/llama-3.3-nemotron-super-49b-v1
+      model: nvidia_nim/nvidia/nemotron-3-super-120b-a12b
       api_key: os.environ/NVIDIA_NIM_API_KEY
       temperature: 0.0
       max_tokens: 16
@@ -311,9 +426,9 @@ router_settings:
   # on the app side at the same time so a half-migrated index is impossible.
   model_group_alias:
     embedding: embedding-google
-  # 2 retries now land on the OTHER deployment in the group (cross-provider),
-  # which is what the removed -fb1 groups used to do.
-  num_retries: 2
+  # The adapter re-enters native auth/quotas for each of at most three attempts.
+  # Provider transport retries are also disabled by the mandatory prehook.
+  num_retries: 0
   retry_after: 1
   # legacy breaker.failure_threshold / cooldown_seconds. Safe now: cooling one
   # deployment down leaves the group's other deployment serving, whereas before
@@ -324,29 +439,29 @@ router_settings:
   # default made the worker group fall back to ITSELF -- the 410 from the dead NIM
   # model reported `Available Model Group Fallbacks=['worker']` and had nowhere to
   # go. A self-loop is worse than no fallback: it looks configured.
+  # Gateway adapter executes these finite lists through native auth/quotas on
+  # every attempt. Explicit claude/gemini aliases have no cross-provider list.
   fallbacks:
-    - {"supervisor": ["worker"]}
-    - {"worker": ["supervisor"]}
-    - {"router": ["worker"]}
-    - {"summarizer": ["worker"]}
-    - {"fallback-probe": ["fallback-probe-fb1"]}   # smoke.sh fallback assertion
-  # Prompt too long for the chosen deployment -> retry on a group that allows more
-  # output room, instead of returning the provider's context error to the client.
+    - {supervisor: [worker, sonnet]}
+    - {worker: [sonnet]}
+    - {router: [worker, sonnet]}
+    - {summarizer: [worker, sonnet]}
+    - {fallback-probe: [fallback-probe-fb1]}
   context_window_fallbacks:
-    - {"router": ["worker"]}
-    - {"summarizer": ["worker"]}
-  # Provider refused on content policy -> a different provider may accept it.
+    - {supervisor: [worker, sonnet]}
+    - {worker: [sonnet]}
+    - {router: [worker, sonnet]}
+    - {summarizer: [worker, sonnet]}
   content_policy_fallbacks:
-    - {"supervisor": ["worker"]}
-    - {"router": ["worker"]}
-    - {"summarizer": ["worker"]}
-  # No default_fallbacks: with every group listed explicitly above, a catch-all
-  # can only ever point a group at itself (see the note on fallbacks).
+    - {supervisor: [worker, sonnet]}
+    - {worker: [sonnet]}
+    - {router: [worker, sonnet]}
+    - {summarizer: [worker, sonnet]}
 
 litellm_settings:
   set_verbose: False         # required off in production
   json_logs: true            # structured stdout so Loki/Promtail can parse it (Phase 8)
-  drop_params: true          # replaces legacy supports_stream_options handling (nvidia)
+  drop_params: false         # reject unsupported parameters; never silently change intent
   request_timeout: 120       # legacy gateway.request_timeout_seconds
   cache: true
   cache_params:
@@ -357,7 +472,8 @@ litellm_settings:
     # aembedding/embedding included: embeddings are deterministic, so caching them
     # is a large saving when the app re-indexes a RAG corpus over the same chunks.
     supported_call_types: ["acompletion", "completion", "aembedding", "embedding"]
-  # gateway_hooks.GatewayPolicyHook: cache only allow-listed aliases at temperature 0
+  # Mandatory hook composes bounded L1 + native Redis exact; semantic is team-admin
+  # opt-in and requires SEMANTIC_REDIS_URL (DB0), SEMANTIC_OLLAMA_URL (local only).
   # NO "prometheus" here. It is ENTERPRISE-gated on this pinned version -- the
   # proxy logs this on every boot and serves no metrics:
   #   "Prometheus metrics are only available for premium users. You must be a
@@ -370,19 +486,13 @@ litellm_settings:
   #   2. "otel" callback -> OTel Collector -> Prometheus/Tempo/Datadog (Phase 8).
   #   3. Set LITELLM_LICENSE and re-add "prometheus".
   #
-  # "otel" is in `callbacks`, not success_callback/failure_callback, so it covers
-  # both. Endpoint and protocol come from OTEL_* in docker-compose.yml.
-  # THE SPANS CARRY THE FULL PROMPT AND COMPLETION. They are stripped by the
-  # attributes/scrub processor in ops/otel/collector.yaml before anything is
-  # stored — pointing OTEL_ENDPOINT at a different collector without that
-  # processor exports every prompt verbatim.
-  # This is also the free replacement for the enterprise /metrics: the collector
-  # derives RED metrics from these spans (spanmetrics) and Prometheus scrapes it.
-  callbacks: [gateway_hooks.proxy_handler_instance, "otel"]
-  # LangSmith observability (LANGSMITH_API_KEY + LANGSMITH_PROJECT from env)
-  success_callback: ["langsmith"]
-  failure_callback: ["langsmith"]
-  langsmith_batch_size: 10   # default 512 delays traces on low traffic
+  # Native callback seam exports only allowlisted metadata; no payload callback.
+  callbacks: [gateway_hooks.proxy_handler_instance, gateway_hooks.telemetry_handler]
+  turn_off_message_logging: true
+  suppress_debug_info: true
+  # Optional external telemetry must not export prompts/completions.
+  success_callback: []
+  failure_callback: []
   # --- prompt injection heuristics: NOT enabled, deliberately ---
   # docs.litellm.ai/docs/proxy/prompt_injection returns 404, so there is no
   # current evidence this is available (or still named this) in the open-source
@@ -396,50 +506,73 @@ litellm_settings:
   #   heuristics_check: true
   #   similarity_check: true
 
+# Native detectors are invoked by the mandatory callback with trusted policy.
+# Never register these independently as default-on: local vectors must stay intact,
+# and native Presidio streaming has a fail-open exception path.
 guardrails:
-  # Request side: mask PII before it reaches any provider.
-  # default_on: false = opt-in per request via {"guardrails": ["presidio-pii"]}.
-  # Each guardrail adds two HTTP hops (analyzer + anonymizer), so measure the p99
-  # delta in Grafana before flipping this to true for all traffic. Presidio also
-  # loads a spaCy model and is the slowest container to start.
   - guardrail_name: presidio-pii
     litellm_params:
       guardrail: presidio
       mode: pre_call
       default_on: false
-      # Restores the original values in the response, so the caller sees real
-      # text while the provider only ever saw the masked version.
-      output_parse_pii: true
+      output_parse_pii: false
       pii_entities_config:
         EMAIL_ADDRESS: MASK
         PHONE_NUMBER: MASK
-        PERSON: MASK
-        # BLOCK, not MASK: a card number or IBAN in a prompt is a mistake worth
-        # rejecting outright rather than quietly cleaning up.
+        # PERSON is deliberately absent. The analyzer ships the English spaCy model, which scores
+        # ordinary Vietnamese words as PERSON at 0.85 -- the same confidence it gives a real name --
+        # so no threshold separates them and masking rewrote ordinary Vietnamese text. Every entity
+        # here is regex with context words and is language-independent; PERSON was the only NLP one.
+        # Restoring it needs a Vietnamese NLP model in the analyzer, not this line. Evidence and the
+        # owner's decision of 2026-10-24: docs/upgrade-acceptance.md.
         CREDIT_CARD: BLOCK
         IBAN_CODE: BLOCK
-        # Vietnamese entities from src/presidio/vn_recognizers.yaml. Listing them
-        # here is required — detection alone does nothing.
         VN_CCCD: MASK
         VN_PHONE: MASK
         VN_MST: MASK
-
-  # Response side: a model can echo PII back, or produce it from context the
-  # request never contained.
   - guardrail_name: presidio-pii-output
     litellm_params:
       guardrail: presidio
       mode: post_call
       default_on: false
+      output_parse_pii: false
+      apply_to_output: true
       pii_entities_config:
         EMAIL_ADDRESS: MASK
         PHONE_NUMBER: MASK
-        CREDIT_CARD: MASK
+        # PERSON: see the note on presidio-pii above.
+        CREDIT_CARD: BLOCK
+        IBAN_CODE: BLOCK
         VN_CCCD: MASK
         VN_PHONE: MASK
         VN_MST: MASK
+  - guardrail_name: content-filter
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: pre_call
+      default_on: false
+      patterns:
+        - {pattern_type: prebuilt, pattern_name: aws_access_key, action: BLOCK}
+        - {pattern_type: prebuilt, pattern_name: aws_secret_key, action: BLOCK}
+        - {pattern_type: prebuilt, pattern_name: github_token, action: BLOCK}
+        - {pattern_type: prebuilt, pattern_name: slack_token, action: BLOCK}
+        - {pattern_type: prebuilt, pattern_name: generic_api_key, action: BLOCK}
+        - pattern_type: regex
+          name: credentials
+          pattern: '(?i)(?:password|passwd|secret|api[_ -]?key)"?\s*[:=]\s*[^\s]{4,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+          action: BLOCK
+      categories:
+        - {category: harmful_child_safety, enabled: true, action: BLOCK}
+        - {category: harmful_illegal_weapons, enabled: true, action: BLOCK}
 
 general_settings:
+  fail_closed_rate_limit_enforcement: true
+  fail_closed_budget_enforcement: true
+  maximum_spend_logs_retention_period: "90d"
+  disable_spend_logs: false
+  store_prompts_in_spend_logs: false
+  spend_logs_metadata_fields:
+    include: [user_api_key_alias, user_api_key_team_id, user_api_key_user_id, spend_logs_metadata, usage_object, applied_guardrails]
   master_key: os.environ/LITELLM_MASTER_KEY
   # models stay in this file (gitops); DB used for keys/teams/spend only
   store_model_in_db: false
@@ -449,14 +582,14 @@ general_settings:
   disable_error_logs: True           # keep provider exceptions out of the DB
   # Actively probe every deployment so a hung provider surfaces before users hit it.
   # fallback-probe WILL report unhealthy by design (see model_list comment).
-  background_health_checks: true
+  background_health_checks: false
   health_check_interval: 300
   # LiteLLM's own alerting, complementary to the Prometheus rules: this covers
   # gateway semantics (budget exceeded, request hanging, provider exception),
   # Prometheus covers infrastructure (container down, exporter down).
   # Needs SLACK_WEBHOOK_URL in the environment; with it unset LiteLLM just skips
   # sending, so leaving this on is safe before the webhook exists.
-  alerting: ["slack"]
+  alerting: []
   alerting_threshold: 300      # seconds before a request counts as hanging
   alert_types:
     - llm_exceptions
