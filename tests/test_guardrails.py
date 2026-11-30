@@ -1708,6 +1708,19 @@ def test_embed_default_response_model_is_the_deployment_name_the_rag_project_pin
     asyncio.run(run())
 
 
+def test_judge_default_response_model_is_the_provider_model_the_rag_harness_checks(monkeypatch):
+    """The RAG harness refuses a judge whose response.model is unknown or a Claude model. Native 1.106 restamps the
+    alias there, so judge.default asks for the provider's own name; any other chat alias keeps the alias."""
+    from litellm.proxy.common_request_processing import should_return_raw_model_name
+    async def run():
+        async with runtime(monkeypatch) as (proxy, _):
+            for alias, raw in (("judge.default", True), ("chat.fast", False)):
+                data = {"model": alias, "messages": [{"role": "user", "content": "Is the sky blue?"}]}
+                result = await proxy.pre_call_hook(auth(), data, "acompletion")
+                assert should_return_raw_model_name(result) is raw, alias
+    asyncio.run(run())
+
+
 def native_stream_frames(provider, complete):
     if provider == "anthropic":
         event = lambda name, data: f"event: {name}\ndata: {json.dumps(data)}\n\n"

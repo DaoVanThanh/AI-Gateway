@@ -1,0 +1,39 @@
+# Gateway-side egress for embed.default (service embed-egress, docker-compose.yml).
+# LiteLLM 1.106.0's ollama embedding handler posts to {api_base}/api/embed with NO
+# headers: extra_headers and api_key are dropped on that path. So the bearer token is
+# added here, and config.yaml points embed.default at http://embed-egress:11434.
+# Only the two paths the gateway uses go out; everything else is 404 locally.
+{
+	admin off
+	auto_https off
+	log {
+		output discard
+	}
+}
+:11434 {
+	request_body {
+		max_size 8MB
+	}
+	route {
+		@embed {
+			method POST
+			path /api/embed
+		}
+		@tags {
+			method GET
+			path /api/tags
+		}
+		# The sandbox edge answers 400 to an X-Forwarded-Host that is not its own.
+		reverse_proxy @embed {$EMBED_UPSTREAM} {
+			header_up Host {upstream_hostport}
+			header_up -X-Forwarded-Host
+			header_up Authorization "Bearer {$EMBED_SANDBOX_TOKEN}"
+		}
+		reverse_proxy @tags {$EMBED_UPSTREAM} {
+			header_up Host {upstream_hostport}
+			header_up -X-Forwarded-Host
+			header_up Authorization "Bearer {$EMBED_SANDBOX_TOKEN}"
+		}
+		respond 404
+	}
+}

@@ -39,6 +39,30 @@ def test_a_chat_alias_is_one_upstream_call_to_a_named_provider():
         assert alias not in named_in_fallbacks, "a chat alias must never be re-routed"
 
 
+def test_the_judge_is_one_non_claude_call_that_no_team_inherits():
+    """RAG's harness judge must come from another model family than the Claude it grades, and its allowlist takes
+    only gpt-/o1/o3/o4/gemini- models. A fallback or retry could land on Claude; "*" would hand a paid model out."""
+    config = yaml.safe_load((ROOT / "src/config.yaml").read_text(encoding="utf-8"))
+    spec = yaml.safe_load((ROOT / "src/teams.yaml").read_text(encoding="utf-8"))
+    routing = config["router_settings"]
+    named_in_fallbacks = {n for key in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+                          for group in (routing.get(key) or []) for source, targets in group.items() for n in (source, *targets)}
+    (deployment,) = [d for d in config["model_list"] if d["model_name"] == "judge.default"]
+    params, info = deployment["litellm_params"], deployment["model_info"]
+    assert params["model"] == "openai/gpt-6.1-sol" and params["api_key"] == "os.environ/OPENAI_API_KEY"
+    assert params["num_retries"] == 0 and params["cooldown_time"] == 0
+    assert info["input_cost_per_token"] > 0 and info["output_cost_per_token"] > 0
+    assert not {"input_cost_per_token", "output_cost_per_token"} & set(params)
+    assert "judge.default" not in named_in_fallbacks
+    assert "judge.default" in spec["wildcard_excludes"]
+    granted = [t["team_alias"] for t in spec["teams"] if "judge.default" in t["aliases"]]
+    assert granted == ["rag-harness-judge"], "only the harness's own team may call the judge"
+    (team,) = [t for t in spec["teams"] if t["team_alias"] == "rag-harness-judge"]
+    assert team["aliases"] == ["judge.default", "judge.fable"]
+    assert [k["aliases"] for k in team["keys"]] == [["judge.default", "judge.fable"]]
+    assert all(k["max_budget"] <= team["max_budget"] for k in team["keys"])
+
+
 def test_a_chat_alias_is_driven_by_the_adapter_and_granted_to_nobody_by_default():
     """Without the adapter there is no x-gateway-selected-model to pin and no per-attempt allowlist check; without
     the wildcard exclusion every team holding "*" would inherit aliases that bill to the academic assistant."""
@@ -68,3 +92,30 @@ def test_sonnet_unsupported_parameters_fail_before_an_upstream_call(params):
     from provider_policy import validate_request
     with pytest.raises(ValueError):
         validate_request("sonnet", params)
+
+
+def test_judge_fable_is_one_fable_call_granted_only_to_the_harness_judge():
+    """Owner 2026-11-25: Fable 5.2 reviews the golden labels. Same rules as judge.default: one upstream call, prices
+    in model_info, out of the wildcard, granted only to the harness's own team, and response.model carries the
+    provider's name so the harness can record which model reviewed."""
+    import sys
+    sys.path.insert(0, str(ROOT / "src"))
+    config = yaml.safe_load((ROOT / "src/config.yaml").read_text(encoding="utf-8"))
+    spec = yaml.safe_load((ROOT / "src/teams.yaml").read_text(encoding="utf-8"))
+    routing = config["router_settings"]
+    named_in_fallbacks = {n for key in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+                          for group in (routing.get(key) or []) for source, targets in group.items() for n in (source, *targets)}
+    (deployment,) = [d for d in config["model_list"] if d["model_name"] == "judge.fable"]
+    params, info = deployment["litellm_params"], deployment["model_info"]
+    assert params["model"] == "anthropic/claude-fable-5-2" and params["api_key"] == "os.environ/ANTHROPIC_API_KEY"
+    assert params["num_retries"] == 0 and params["cooldown_time"] == 0
+    assert info["input_cost_per_token"] == 0.000008 and info["output_cost_per_token"] == 0.00004
+    assert not {"input_cost_per_token", "output_cost_per_token"} & set(params)
+    assert "judge.fable" not in named_in_fallbacks
+    assert "judge.fable" in spec["wildcard_excludes"]
+    granted = [t["team_alias"] for t in spec["teams"] if "judge.fable" in t["aliases"]]
+    assert granted == ["rag-harness-judge"]
+    (team,) = [t for t in spec["teams"] if t["team_alias"] == "rag-harness-judge"]
+    assert all("judge.fable" in k["aliases"] for k in team["keys"])
+    from gateway_hooks import RAW_MODEL_ALIASES
+    assert {"judge.default", "judge.fable"} <= RAW_MODEL_ALIASES

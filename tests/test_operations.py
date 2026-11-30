@@ -12,6 +12,188 @@ ROOT = Path(__file__).resolve().parents[1]
 SECRET = "private-prompt-sk-secret-credential-user@example.test"
 
 
+@pytest.mark.parametrize("extension", ["css", "js", "woff2"])
+def test_admin_ui_assets_referenced_by_native_html_are_readable(extension):
+    import re
+    import httpx
+    from gateway_app import app
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            page = await client.get("/ui/")
+            assert page.status_code == 200
+            assets = re.findall(r'(?:href|src)="([^"<>]+)"', page.text)
+            asset = next(path for path in assets if path.endswith("." + extension))
+            response = await client.get(asset)
+            assert response.status_code == 200, asset
+            assert response.content
+            assert "text/html" not in response.headers["content-type"]
+            assert "application/json" not in response.headers["content-type"]
+            head = await client.head(asset)
+            assert head.status_code == 200
+            assert head.headers["content-length"] == response.headers["content-length"]
+            assert head.content == b""
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("path", ["/get_image", "/get_favicon"])
+def test_admin_ui_brand_images_are_readable(path):
+    import httpx
+    from gateway_app import app
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            response = await client.get(path)
+            assert response.status_code == 200
+            assert response.headers["content-type"].startswith("image/")
+            assert response.content
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/litellm-asset-prefix/_next/static/chunks/app.js"),
+    ("PUT", "/litellm-asset-prefix/_next/static/chunks/app.js"),
+    ("DELETE", "/litellm-asset-prefix/_next/static/chunks/app.js"),
+    ("POST", "/get_image"),
+    ("POST", "/get_favicon"),
+    ("POST", "/v2/model/info"),
+    ("POST", "/get/ui_settings"),
+    ("PATCH", "/get/ui_theme_settings"),
+    ("GET", "/v2/model/info-private"),
+    ("GET", "/get/config/unreviewed"),
+    ("GET", "/litellm-asset-prefix/model/new"),
+    ("GET", "/litellm-asset-prefix/_next-private/config"),
+    ("GET", "/unreviewed-endpoint"),
+    ("GET", "/v2/login"),
+    ("PUT", "/v2/login"),
+    ("POST", "/v2/login-extra"),
+    ("POST", "/v2/login/extra"),
+    ("POST", "/v2/model/new"),
+])
+def test_ui_asset_access_does_not_admit_writes_or_unrelated_routes(method, path):
+    import httpx
+    from gateway_app import GatewayBoundary
+
+    async def native(scope, receive, send):
+        raise AssertionError("unreviewed request reached native runtime")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=GatewayBoundary(native)), base_url="http://local") as client:
+            response = await client.request(method, path)
+            assert response.status_code == 403
+            assert response.json()["error"]["type"] == "gateway_policy_error"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_native_json_login_reaches_authenticator_and_preserves_session_response(monkeypatch, accepted):
+    import httpx
+    import jwt
+    from fastapi import HTTPException
+    from gateway_app import app
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth import login_utils
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    signing_key = "fixture-ui-session-signing-key-at-least-32-bytes"
+    monkeypatch.setattr(proxy_server, "master_key", signing_key)
+    monkeypatch.setattr(proxy_server, "general_settings", {})
+    monkeypatch.delenv("PROXY_BASE_URL", raising=False)
+    monkeypatch.setattr(PrismaDBExceptionHandler, "is_database_service_unavailable_error", lambda exc: False)
+
+    # Replace credential/database I/O only; native parsing, JWT, cookies and errors remain real.
+    async def authenticate(**kwargs):
+        assert kwargs["username"] == "fixture-admin"
+        assert kwargs["password"] == "fixture-password"
+        assert kwargs["master_key"] == signing_key
+        if not accepted:
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        return login_utils.LoginResult(user_id="fixture-admin", key="sk-fixture-ui-session",
+                                       user_email=None, user_role="proxy_admin")
+
+    monkeypatch.setattr(login_utils, "authenticate_user", authenticate)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            response = await client.post("/v2/login", json={"username": "fixture-admin", "password": "fixture-password"})
+            assert response.status_code == (200 if accepted else 401), response.text
+            if accepted:
+                body = response.json()
+                assert body["redirect_url"] == "http://local/ui?login=success"
+                assert response.cookies["token"] == body["token"]
+                claims = jwt.decode(body["token"], signing_key, algorithms=["HS256"])
+                assert claims["key"] == "sk-fixture-ui-session"
+                assert claims["user_role"] == "proxy_admin"
+                assert claims["exp"] > 0
+            else:
+                assert response.json()["error"]["type"] == "auth_error"
+                assert "token" not in response.cookies
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("api_key,expected_status", [(None, 401), ("sk-ui-route-test-only", 200)])
+def test_admin_ui_v2_model_catalog_preserves_native_auth(monkeypatch, api_key, expected_status):
+    import httpx
+    from gateway_app import app
+    from litellm.proxy import proxy_server
+    from litellm.caching.caching import DualCache
+    from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+    monkeypatch.setattr(proxy_server, "master_key", "sk-ui-route-test-only")
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", DualCache())
+    # No database is used here; its optional Prisma driver is absent from the dev environment.
+    monkeypatch.setattr(PrismaDBExceptionHandler, "is_database_service_unavailable_error", lambda exc: False)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            response = await client.get("/v2/model/info?include_team_models=true&page=1&size=50",
+                                        headers={"Authorization": f"Bearer {api_key}"} if api_key else {})
+            assert response.status_code == expected_status, response.text
+            if expected_status == 200:
+                assert response.json() == {"data": [], "total_count": 0, "current_page": 1,
+                                           "total_pages": 0, "size": 50}
+            else:
+                assert response.json()["error"]["type"] == "auth_error"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("path", [
+    "/get/ui_settings", "/get/ui_theme_settings",
+    "/litellm/.well-known/litellm-ui-config", "/health/license", "/health/readiness/details",
+    "/v2/user/info", "/public/litellm_blog_posts", "/gateway/daily/activity",
+    "/get/user_banner", "/api/plugins", "/get/latest_release_info",
+    "/config/list", "/public/litellm_model_cost_map", "/credentials",
+])
+def test_admin_ui_bootstrap_routes_are_read_only(method, path):
+    import httpx
+    from gateway_app import GatewayBoundary
+    from starlette.responses import JSONResponse
+
+    async def native(scope, receive, send):
+        assert scope["method"] == "GET" and scope["path"] == path
+        return await JSONResponse({"values": {"fixture_setting": True}})(scope, receive, send)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=GatewayBoundary(native)), base_url="http://local") as client:
+            response = await client.request(method, path)
+            if method == "GET":
+                assert response.status_code == 200
+                assert response.json() == {"values": {"fixture_setting": True}}
+            else:
+                assert response.status_code == 403
+                assert response.json()["error"]["type"] == "gateway_policy_error"
+
+    asyncio.run(run())
+
+
 def test_log_formatter_never_renders_payload_args_exception_stack_or_extra():
     from gateway_telemetry import MetadataFormatter
     stream = io.StringIO()
@@ -48,6 +230,7 @@ def test_free_and_local_exemptions_are_model_and_endpoint_scoped():
         ("nvidia_nim/nvidia/nemotron-3-super-120b-a12b", None),
         ("nvidia_nim/nvidia/nemotron-3-embed-1b", "https://integrate.api.nvidia.com/v1"),
         ("ollama/bge-m3", "http://host.docker.internal:41434"),
+        ("ollama/bge-m3", "http://embed-egress:11434"),
     ]:
         assert resolved_pricing({"model": model, "api_base": base})["input_cost_per_token"] == 0
 

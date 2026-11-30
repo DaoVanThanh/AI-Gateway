@@ -1,0 +1,33 @@
+# Runs INSIDE the Docker sandbox, in front of Ollama. Started by sandbox-proxy.sh.
+# The sandbox publishes port 11434 publicly, so Caddy takes 11434 and Ollama moves
+# to 127.0.0.1:11435. Only a bearer-authenticated POST /api/embed, and GET /api/tags
+# (the gateway verifies the bge-m3 digest with it), reach Ollama.
+{
+	admin off
+	auto_https off
+}
+:11434 {
+	request_body {
+		max_size 8MB
+	}
+	route {
+		@unauthorized not header Authorization "Bearer {$EMBED_SANDBOX_TOKEN}"
+		respond @unauthorized 401
+		@embed {
+			method POST
+			path /api/embed
+		}
+		@tags {
+			method GET
+			path /api/tags
+		}
+		# Ollama bound to loopback rejects a non-local Host header with 403.
+		reverse_proxy @embed 127.0.0.1:11435 {
+			header_up Host 127.0.0.1:11435
+		}
+		reverse_proxy @tags 127.0.0.1:11435 {
+			header_up Host 127.0.0.1:11435
+		}
+		respond 404
+	}
+}

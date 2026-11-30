@@ -75,6 +75,7 @@ services:
       NVIDIA_NIM_API_KEY: ${NVIDIA_API_KEY}
       GEMINI_API_KEY: ${GOOGLE_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-${CLAUDE_API_KEY:-}}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OTEL_ENDPOINT: http://otel-collector:4317
       GATEWAY_EVENT_LOG: /var/log/gateway/events.jsonl
       UI_USERNAME: ${UI_USERNAME:-}
@@ -88,6 +89,7 @@ services:
       - presidio-analyzer
       - presidio-anonymizer
       - otel-collector
+      - embed-egress
     healthcheck:
       # Python, not curl: the image is python-based so this always exists, whereas a
       # curl-based check reports "unhealthy" forever and silently if curl is absent.
@@ -319,6 +321,19 @@ services:
     restart: unless-stopped
     logging: *default-logging
     # networks: [infra]
+
+  # embed.default's way out to the bge-m3 sandbox: adds the bearer token LiteLLM's
+  # ollama embedding path cannot send. See ops/embed-egress/Caddyfile.
+  embed-egress:
+    image: caddy:2.11.4-alpine
+    container_name: llm-embed-egress
+    volumes:
+      - ./ops/embed-egress/Caddyfile:/etc/caddy/Caddyfile:ro
+    environment:
+      EMBED_UPSTREAM: ${EMBED_UPSTREAM:?set EMBED_UPSTREAM}
+      EMBED_SANDBOX_TOKEN: ${EMBED_SANDBOX_TOKEN:-}
+    restart: unless-stopped
+    logging: *default-logging
 
   # ---- PII guardrail backends ----
   # No longer behind a profile: a guardrail that has to be remembered at start-up

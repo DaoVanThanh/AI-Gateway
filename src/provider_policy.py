@@ -108,7 +108,8 @@ def resolved_pricing(params, model_info=None, *, lookup=None):
         NVIDIA_CHAT: {"", "https://integrate.api.nvidia.com/v1"},
         NVIDIA_EMBED: {"", "https://integrate.api.nvidia.com/v1"},
         OPENROUTER_FREE: {"", "https://openrouter.ai/api/v1"},
-        "ollama/bge-m3": {"http://host.docker.internal:41434", "http://localhost:41434", "http://127.0.0.1:41434"},
+        "ollama/bge-m3": {"http://host.docker.internal:41434", "http://localhost:41434", "http://127.0.0.1:41434",
+                          "http://embed-egress:11434"},
         "ollama/bge-m3:latest": {"http://host.docker.internal:41434", "http://localhost:41434", "http://127.0.0.1:41434"},
         "openai/probe-never-answers": {"http://127.0.0.1:9/v1"},
     }

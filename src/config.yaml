@@ -68,6 +68,49 @@ model_list:
   # deployment, provider or region, which is a consent breach on their side, and a cached answer would settle a
   # charge for zero calls. Either change breaks a caller that is behaving correctly, so it is a design change on
   # both sides rather than an edit here (agreed with the RAG session, 2026-10-24).
+  # judge.default: the RAG harness's labelling judge (W5, owner 2026-11-04). It must not be a Claude model, so it
+  # is OpenAI and, like chat.*, has no fallback and no retry: one request is one upstream call.
+  # gpt-6.1-sol (owner's choice, 2026-11-04) verified on https://developers.openai.com/api/docs/models/gpt-6.1-sol,
+  # https://developers.openai.com/api/docs/pricing and in LiteLLM 1.106.0's cost map (litellm_provider openai,
+  # $2 / $10 per million tokens; above 272K input tokens $4 / $15 for the whole request). It is a reasoning model:
+  # reasoning tokens count against max_tokens, which is why it is 16384, the value the RAG harness sends.
+  - model_name: judge.default
+    litellm_params:
+      model: openai/gpt-6.1-sol
+      api_key: os.environ/OPENAI_API_KEY
+      api_base: https://api.openai.com/v1
+      max_tokens: 16384
+      timeout: 120
+      stream_timeout: 30
+      num_retries: 0
+      cooldown_time: 0
+    model_info:
+      input_cost_per_token: 0.000002
+      output_cost_per_token: 0.00001
+      input_cost_per_token_above_272k_tokens: 0.000004
+      output_cost_per_token_above_272k_tokens: 0.000015
+      max_input_tokens: 922000
+      max_output_tokens: 128000
+  # judge.fable: Claude Fable 5.2 reviews the golden labels gpt-6.1-sol wrote (owner 2026-11-25; the same-family
+  # rule was dropped by the owner on 2026-11-24). Same contract as judge.default: one request, one upstream call.
+  # Model id and $8 / $40 per million tokens, 1M context, 128K output: claude-api skill model table (cached
+  # 2026-11-03), checked 2026-11-25; the key lists claude-fable-5-2 on GET /v1/models (2026-11-25). Fable rejects
+  # temperature/top_p/top_k and disabled thinking with a 400; the harness sends none of them.
+  - model_name: judge.fable
+    litellm_params:
+      model: anthropic/claude-fable-5-2
+      api_key: os.environ/ANTHROPIC_API_KEY
+      api_base: https://api.anthropic.com
+      max_tokens: 16384
+      timeout: 300
+      stream_timeout: 60
+      num_retries: 0
+      cooldown_time: 0
+    model_info:
+      input_cost_per_token: 0.000008
+      output_cost_per_token: 0.00004
+      max_input_tokens: 1000000
+      max_output_tokens: 128000
   - model_name: chat.fast
     litellm_params:
       model: anthropic/claude-haiku-5-5
@@ -228,10 +271,15 @@ model_list:
   # 127.0.0.1:41434 and reached here via host.docker.internal. Local model, so the
   # 0.0 pricing is real, not the D1 copy-paste defect; smoke.sh exempts ^ollama/.
   # Local preflight 2026-10-19 verified BGE-M3 digest below and 1024 dimensions.
+  # 2026-11-02: moved to Ollama 0.40.13 in a Docker sandbox (same digest). LiteLLM's
+  # ollama embedding path sends no headers, so the bearer token is added by the
+  # embed-egress sidecar (ops/embed-egress/Caddyfile, docker-compose.yml).
+  # Rollback: swap api_base back to the commented local line and restart the gateway.
   - model_name: embed.default
     litellm_params:
       model: ollama/bge-m3
-      api_base: http://host.docker.internal:41434
+      api_base: http://embed-egress:11434
+      # api_base: http://host.docker.internal:41434
       timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
@@ -423,11 +471,17 @@ guardrails:
           name: credentials
           pattern: '(?i)(?:password|passwd|secret|api[_ -]?key)"?\s*[:=]\s*[^\s]{4,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
           action: BLOCK
+      # TEMP 2026-10-29 (owner: "Tắt 2 nhóm categories"): both off. harmful_child_safety blocks any
+      # standalone "cp" and "child + body/physical" in one sentence, which ML text (CP decomposition,
+      # child network) hits; it refused RAG Deep screening output after the provider had billed it.
+      # Secret patterns above stay on. Set enabled back to true to restore.
       categories:
-        - {category: harmful_child_safety, enabled: true, action: BLOCK}
-        - {category: harmful_illegal_weapons, enabled: true, action: BLOCK}
+        - {category: harmful_child_safety, enabled: false, action: BLOCK}
+        - {category: harmful_illegal_weapons, enabled: false, action: BLOCK}
 
 general_settings:
+  # An explicit empty registry avoids the native UI's unset-field 400.
+  plugins: []
   fail_closed_rate_limit_enforcement: true
   fail_closed_budget_enforcement: true
   maximum_spend_logs_retention_period: "90d"
@@ -442,8 +496,7 @@ general_settings:
   proxy_batch_write_at: 60           # batch spend-log writes instead of one per request
   database_connection_pool_limit: 10 # PER WORKER — multiply by replica count vs max_connections
   disable_error_logs: True           # keep provider exceptions out of the DB
-  # Actively probe every deployment so a hung provider surfaces before users hit it.
-  # fallback-probe WILL report unhealthy by design (see model_list comment).
+  # Active provider probes stay disabled; readiness checks gateway/DB health only.
   background_health_checks: false
   health_check_interval: 300
   # LiteLLM's own alerting, complementary to the Prometheus rules: this covers

@@ -7,6 +7,7 @@ import json
 import hashlib
 import re
 import time
+from urllib.parse import parse_qsl
 from starlette.responses import JSONResponse
 from fastapi import HTTPException
 from gateway_hooks import client_request_context
@@ -18,7 +19,50 @@ INFERENCE_PATHS = {"/chat/completions", "/completions", "/embeddings", "/respons
 REQUEST_TIMEOUT_SECONDS = 120
 DISCONNECT_GRACE_SECONDS = 1
 ADMIN_PREFIXES = ("/key/", "/team/", "/user/", "/organization/", "/customer/", "/spend/", "/budget/", "/ui", "/sso/", "/login", "/logout")
-READ_PATHS = {"/models", "/model/info", "/health", "/health/liveliness", "/health/readiness", "/health/services", "/metrics"}
+UI_ASSET_PREFIX = "/litellm-asset-prefix/_next/"
+READ_PATHS = {
+    "/models", "/model/info", "/v2/model/info", "/health/liveliness",
+    "/health/readiness", "/health/services", "/metrics", "/get_image", "/get_favicon",
+    # Read requests made by the pinned native Admin UI; native auth still applies.
+    "/get/ui_settings", "/get/ui_theme_settings", "/litellm/.well-known/litellm-ui-config",
+    "/health/license", "/health/readiness/details", "/v2/user/info", "/public/litellm_blog_posts",
+    "/gateway/daily/activity", "/get/user_banner", "/api/plugins", "/get/latest_release_info",
+    "/config/list", "/public/litellm_model_cost_map", "/credentials",
+}
+# Exact native paths used by the pinned 1.106.0 UI, including its real /v1 routes.
+# Do not use prefix admission: adjacent management routes can execute models/tools.
+ADMIN_READ_PATHS = {
+    "/.well-known/litellm-ui-config", "/access_group/list", "/alerting/settings",
+    "/auto_router/benchmarks", "/cache/settings", "/callbacks/configs", "/claude-code/plugins",
+    "/cloudzero/settings", "/config/block_requests_for_models_without_pricing",
+    "/config/cost_discount_config", "/config/cost_margin_config", "/config/field/info",
+    "/config/pass_through_endpoint", "/config_overrides/cyberark", "/config_overrides/hashicorp_vault",
+    "/coordination_redis/settings", "/cost_optimization/prompt_caching/requests", "/email/event_settings",
+    "/get/config/callbacks", "/get/default_team_settings", "/get/internal_user_settings",
+    "/get/mcp_semantic_filter_settings", "/get/mcp_tool_search_settings", "/get/sso_settings",
+    "/get/websearch_interception_settings", "/global/activity/cache_hits", "/guardrails/list",
+    "/guardrails/submissions", "/guardrails/ui/add_guardrail_settings", "/guardrails/ui/provider_specific_params",
+    "/guardrails/usage/overview", "/health/latest", "/lens", "/lens/datasets", "/lens/signals",
+    "/lens/service", "/lens/activity/available",
+    "/management/v1/budgets", "/model-insights", "/model/cost_map/source", "/model_group/info",
+    "/policies/attachments/list", "/policies/list", "/policy/templates", "/project/list", "/prompts/list",
+    "/public/agents/fields", "/public/model_hub/info", "/public/providers/fields", "/router/fields",
+    "/router/settings", "/schedule/model_cost_map_reload/status", "/search_tools/list",
+    "/search_tools/ui/available_providers", "/tag/daily/activity/aggregated", "/tag/list", "/tag/summary",
+    "/v1/access_group", "/v1/agents", "/v1/indexes", "/v1/mcp/network/client-ip", "/v1/mcp/server",
+    "/v1/mcp/server/submissions", "/v1/mcp/sessions", "/v1/mcp/toolset", "/v1/mcp/user-env-vars/status",
+    "/v1/memory", "/v1/tool/list", "/v1/tool/spend", "/v1/traces", "/v1/traces/agents",
+    "/v1/workflows/runs", "/v2/guardrails/list", "/v2/team/list", "/vector_store/list",
+    "/health/history", "/guardrails/usage/logs",
+    "/global/activity", "/global/activity/model", "/global/activity/exceptions",
+    "/global/activity/exceptions/deployment", "/global/spend", "/global/spend/keys",
+    "/global/spend/teams", "/global/spend/models", "/global/spend/provider", "/global/spend/tags",
+    "/global/spend/all_tag_names", "/global/spend/logs", "/global/spend/report", "/global/all_end_users",
+}
+ADMIN_DETAIL_READ = re.compile(
+    r"/(?:guardrails/usage/detail/[^/]+|guardrails/[^/]+/info|prompts/[^/]+/(?:info|versions)"
+    r"|credentials/by_name/.+|credentials/by_model/[^/]+)"
+)
 RESERVED = {"api_base", "base_url", "api_key", "api_version", "custom_llm_provider", "deployment",
     "deployment_id", "model_info", "model_list", "model_group", "model_group_alias", "router",
     "fallbacks", "default_fallbacks", "context_window_fallbacks", "content_policy_fallbacks",
@@ -267,6 +311,29 @@ class GatewayBoundary:
                     "duration": time.monotonic() - started, "policy": policy.get("guardrail_policy", "unknown"),
                     "cache": response_headers.get(b"x-gateway-cache", b"miss").decode("ascii", errors="ignore"),
                     "attempts": state.get("attempts", 0), "reason": "fallback" if state.get("attempts", 0) > 1 else (state.get("reason") or {}).get("cause", "explicit")})
+        if path.startswith(UI_ASSET_PREFIX) and scope.get("method") in {"GET", "HEAD"}:
+            return await self.native_app(scope, receive, send)
+        if path == "/v2/login" and scope.get("method") == "POST":
+            return await self.native_app(scope, receive, send)
+        if path in {"/health", "/mcp/server/health"}:
+            return await refused({"error": {"message": "Active health probes are disabled by gateway policy. Use /health/readiness or /health/latest for saved status.",
+                                            "type": "gateway_policy_error"}}, 403)(scope, receive, send)
+        if scope.get("path") == "/v1/agents" and any(
+            key == "query" or (key == "health_check" and value.lower() not in {"false", "0", "off", "no", "f", "n"})
+            for key, value in parse_qsl(scope.get("query_string", b"").decode("latin-1"), keep_blank_values=True)
+        ):
+            return await refused({"error": {"message": "Agent semantic search and active health probes are disabled by gateway policy. Plain agent listing is available.",
+                                            "type": "gateway_policy_error"}}, 403)(scope, receive, send)
+        if path.startswith("/model/") and scope.get("method") in {"POST", "PUT", "PATCH", "DELETE"}:
+            return await refused({"error": {"message": "Models are managed in src/config.yaml (store_model_in_db=false). Edit that file and restart the gateway to apply model changes.",
+                                            "type": "gateway_policy_error"}}, 403)(scope, receive, send)
+        if scope.get("method") == "GET" and (
+            scope.get("path") in ADMIN_READ_PATHS or ADMIN_DETAIL_READ.fullmatch(scope.get("path", ""))
+        ):
+            return await self.native_app(scope, receive, send)
+        # Native end-user analytics takes body filters but only reads stored spend.
+        if scope.get("path") == "/global/spend/end_users" and scope.get("method") == "POST":
+            return await self.native_app(scope, receive, send)
         if (path in READ_PATHS and scope.get("method") == "GET") or path.startswith(ADMIN_PREFIXES):
             return await self.native_app(scope, receive, send)
         return await refused({"error": "Endpoint cannot enforce gateway policy"}, 403)(scope, receive, send)

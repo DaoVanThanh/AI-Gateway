@@ -39,15 +39,36 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 TEAMS_FILE = REPO_ROOT / "src" / "teams.yaml"
 KEY_DIR = REPO_ROOT / "secrets" / "keys"
 
-TEAM_FIELDS = ("max_budget", "budget_duration", "rpm_limit", "tpm_limit")
+TEAM_FIELDS = ("max_budget", "budget_duration", "rpm_limit", "tpm_limit", "model_max_budget")
 # allowed_routes is what makes a read-only key read-only: a key restricted to /spend/logs cannot reach /v1/*
 # whatever models it inherits from its team.
-KEY_FIELDS = ("rpm_limit", "tpm_limit", "max_budget", "budget_duration", "duration", "allowed_routes")
+KEY_FIELDS = ("rpm_limit", "tpm_limit", "max_budget", "budget_duration", "duration", "allowed_routes",
+              "model_max_budget")
 POLICY_VALUES = {"guardrail_policy": ("standard", "strict"), "cache_mode": ("exact", "semantic")}
 
 
 class GatewayError(RuntimeError):
     pass
+
+
+def declared_budgets(value) -> dict:
+    """`model_max_budget` reduced to the members teams.yaml actually declares.
+
+    LiteLLM stores it as a BudgetConfig and echoes the whole object back, with every member it was not given
+    set to null. Comparing that to the spec reports drift on every run, so the team is rewritten each time and
+    the script stops being idempotent."""
+    return {model: {k: v for k, v in (config or {}).items() if v is not None}
+            for model, config in (value or {}).items()}
+
+
+def check_model_budgets(spec: dict, models: list[str], what: str) -> None:
+    """A per-model budget on a model the allowlist does not carry is never charged against anything.
+
+    Nothing rejects it: the budget sits in the database, no request can ever match it, and `/team/info` shows
+    it as configured. A typo in a model name is therefore an unlimited team that reads like a capped one."""
+    unknown = sorted(set(declared_budgets(spec.get("model_max_budget"))) - set(models))
+    if unknown:
+        raise GatewayError(f"{what}: model_max_budget names {', '.join(unknown)}, which it is not allowed to call")
 
 
 def call(base: str, key: str, path: str, payload: dict | None = None) -> dict:
@@ -147,7 +168,14 @@ def team_drift(existing: dict, spec: dict, models: list[str]) -> dict:
     changes = {}
     for field in TEAM_FIELDS:
         want = spec.get(field)
-        if want is not None and existing.get(field) != want:
+        if want is None:
+            continue
+        live = existing.get(field)
+        if field == "model_max_budget":
+            live, want_cmp = declared_budgets(live), declared_budgets(want)
+        else:
+            want_cmp = want
+        if live != want_cmp:
             changes[field] = want
     if sorted(existing.get("models") or []) != models:
         changes["models"] = models
@@ -261,6 +289,11 @@ def main() -> int:
         models, warnings = resolve_models(team.get("aliases"), catalogue, never_grant, wildcard_excludes)
         for w in warnings:
             print(f"  WARNING [{alias}] {w}", file=sys.stderr)
+        check_model_budgets(team, models, f"team {alias!r}")
+        for key_spec in team.get("keys") or []:
+            # Against the team's allowlist here, so a mistyped model name writes nothing at all. The key's own
+            # narrower list is checked again below, once it has been resolved.
+            check_model_budgets(key_spec, models, f"key {key_spec.get('key_alias')!r}")
 
         existing = live.get(alias)
         if existing is None:
@@ -304,6 +337,7 @@ def main() -> int:
                 key_models, key_warnings = resolve_models(key_spec["aliases"], catalogue, never_grant, wildcard_excludes)
                 if key_warnings or not key_models or not set(key_models) <= set(models):
                     raise GatewayError(f"key {key_alias!r} must specify permitted team aliases")
+            check_model_budgets(key_spec, key_models or models, f"key {key_alias!r}")
             if key_alias in known:
                 current = known[key_alias]
                 if key_spec.get("reconcile_existing"):

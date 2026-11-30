@@ -346,3 +346,83 @@ def test_bootstrap_creates_policy_and_restricted_key_once(tmp_path, monkeypatch)
         "metadata": {"guardrail_policy": "strict", "cache_mode": "semantic"}}),
         ("/key/generate", {"team_id": "new-id", "key_alias": "embed-client", "models": ["embed.default"],
                            "rpm_limit": 4, "duration": "90d"})]
+
+
+def _budget_api(teams, keys, writes, catalogue=("worker", "embed.default")):
+    """A gateway that stores model_max_budget the way LiteLLM does: as a whole BudgetConfig, with every
+    member the caller did not give echoed back as null."""
+    def api(base, master, path, payload=None):
+        route = urlsplit(path).path
+        if route == "/v1/models":
+            return {"data": [{"id": m} for m in catalogue]}
+        if route == "/team/list":
+            return copy.deepcopy(teams)
+        if route == "/key/list":
+            return {"keys": copy.deepcopy(keys), "total_pages": 1}
+        writes.append((route, copy.deepcopy(payload)))
+        stored = copy.deepcopy(payload)
+        if "model_max_budget" in stored:
+            stored["model_max_budget"] = {
+                model: {"max_budget": None, "budget_duration": None, "tpm_limit": None, "rpm_limit": None,
+                        **config}
+                for model, config in stored["model_max_budget"].items()}
+        if route == "/team/new":
+            teams.append({"team_id": "new-id", **stored})
+            return teams[-1]
+        if route == "/key/generate":
+            keys.append({"token": "hash-created", **stored})
+            return {"key": "staging-test-only", "token": "hash-created"}
+        pytest.fail(f"unexpected mutation {route}")
+    return api
+
+
+def test_per_model_budget_is_applied_once_and_not_rewritten_by_the_null_members_litellm_echoes(
+        tmp_path, monkeypatch):
+    """A team budget caps every model it can call together, so `max_budget` alone cannot stop one expensive
+    model from eating the month. model_max_budget caps them one by one -- but LiteLLM returns it as a full
+    BudgetConfig, and comparing that to the three fields teams.yaml declares makes every run report drift and
+    rewrite the team, which is how a bootstrap script stops being safe to re-run."""
+    manifest = tmp_path / "teams.yaml"
+    manifest.write_text(yaml.safe_dump({"teams": [{
+        "team_alias": "capped", "aliases": ["*"],
+        "model_max_budget": {"worker": {"max_budget": 5, "budget_duration": "30d"}},
+        "keys": [{"key_alias": "capped-prod",
+                  "model_max_budget": {"worker": {"max_budget": 2, "budget_duration": "30d"}}}]}]}))
+    teams, keys, writes = [], [], []
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-only")
+    monkeypatch.setattr(bootstrap, "call", _budget_api(teams, keys, writes))
+    monkeypatch.setattr(bootstrap, "KEY_DIR", tmp_path / "keys")
+    monkeypatch.setattr(bootstrap, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["bootstrap_teams", "--file", str(manifest)])
+
+    assert bootstrap.main() == 0
+    assert [route for route, _ in writes] == ["/team/new", "/key/generate"]
+    assert dict(writes)["/team/new"]["model_max_budget"] == {"worker": {"max_budget": 5,
+                                                                       "budget_duration": "30d"}}
+    assert dict(writes)["/key/generate"]["model_max_budget"] == {"worker": {"max_budget": 2,
+                                                                           "budget_duration": "30d"}}
+    assert bootstrap.main() == 0, "a second run must be a no-op"
+    assert [route for route, _ in writes] == ["/team/new", "/key/generate"], "the echoed nulls are not drift"
+
+
+@pytest.mark.parametrize("where", ["team", "key"])
+def test_a_per_model_budget_on_a_model_the_allowlist_refuses_is_rejected_before_any_team_is_written(
+        tmp_path, monkeypatch, where):
+    """The budget would be stored and never charged: no request can name a model the allowlist refuses, so the
+    counter stays at zero forever while /team/info reports the cap. A typo is an uncapped team that reads as
+    capped, which is the one failure this field can produce silently."""
+    budget = {"model_max_budget": {"wroker": {"max_budget": 5, "budget_duration": "30d"}}}
+    team = {"team_alias": "capped", "aliases": ["worker"], "keys": [{"key_alias": "capped-prod"}]}
+    team.update(budget) if where == "team" else team["keys"][0].update(budget)
+    manifest = tmp_path / "teams.yaml"
+    manifest.write_text(yaml.safe_dump({"teams": [team]}))
+    writes = []
+    monkeypatch.setenv("LITELLM_MASTER_KEY", "test-only")
+    monkeypatch.setattr(bootstrap, "call", _budget_api([], [], writes))
+    monkeypatch.setattr(bootstrap, "KEY_DIR", tmp_path / "keys")
+    monkeypatch.setattr(bootstrap, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(sys, "argv", ["bootstrap_teams", "--file", str(manifest)])
+
+    with pytest.raises(bootstrap.GatewayError):
+        bootstrap.main()
+    assert writes == [], "nothing is written when a budget names a model the allowlist refuses"

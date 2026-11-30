@@ -1,5 +1,7 @@
 > Current upgrade deployment and safety gates: [Operations runbook](docs/operations.md).
-> Production cutover is pending task7. Do not run legacy paid smoke scripts outside the USD 5 capped runner.
+> Local `llm-gateway` runs the pinned LiteLLM **1.106.0** image after the 2026-10-24 cutover (previously 1.77.7). This is the local Docker deployment, not a VPS deployment. Do not run legacy paid smoke scripts outside the USD 5 capped runner.
+>
+> Admin UI: model configuration remains in `src/config.yaml` (`store_model_in_db: false`); model writes through the UI are disabled. Enterprise features require a license. Active model/MCP health probes and agent semantic search are disabled; use `/health/readiness` for gateway readiness. Historical phase tables below are not a current acceptance checklist; see [verified results](docs/upgrade-acceptance.md).
 
 # LLM Gateway
 

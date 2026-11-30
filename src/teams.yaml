@@ -14,6 +14,18 @@
 #
 # Budgets in USD require resolved per-token prices on paid deployments; the
 # pricing guard in src/smoke.sh checks this. Free/local deployments cost zero.
+#
+# max_budget is one pot for every model a team can call, so the cheap alias and
+# the expensive one drain it together and one runaway model can eat the month.
+# model_max_budget caps them separately, on a team or on a key:
+#
+#   model_max_budget:
+#     chat.strong: {max_budget: 150, budget_duration: 30d}
+#
+# Each entry also takes rpm_limit / tpm_limit. The model must be one the team
+# (or key) is allowed to call: a budget on any other name is stored, never
+# charged, and shown by /team/info as if it were in force, so bootstrap refuses
+# it rather than leaving an uncapped team that reads as capped.
 
 teams:
   - team_alias: default-team
@@ -36,8 +48,18 @@ teams:
         max_budget: 25
         budget_duration: 30d
         duration: 90d
-      # Attach the pre-existing RAG key without rotating it or resetting limits,
-      # spend or expiry. Explicit key permissions remain embed.default only.
+
+  # RAG embeddings (2026-10-31, owner: "Nâng rpm 1200"). Local Ollama bge-m3, cost 0. The RAG indexer sends one
+  # chunk per request (EMBED_BATCH_SIZE=1) so user queries are not queued behind indexing batches; default-team's
+  # rpm 60 capped indexing at ~1 chunk/s and returned 429 on bursts. A separate team keeps default-team's chat
+  # limits unchanged. The pre-existing key moves here without rotating it or resetting spend or expiry.
+  - team_alias: rag-embedding
+    aliases: [embed.default]
+    guardrail_policy: standard
+    cache_mode: exact
+    rpm_limit: 1200
+    tpm_limit: 2000000
+    keys:
       - key_alias: rag-dev-embed
         aliases: [embed.default]
         reconcile_existing: true
@@ -73,6 +95,28 @@ teams:
         allowed_routes: ["/spend/logs"]
         duration: 90d
 
+  # The RAG harness's labelling judge (W5, owner 2026-11-04). No gateway key served the harness before: its
+  # `harness run` key is a RAG user key at the edge, not a gateway key. A team of its own keeps a paid model off
+  # every other budget. $20 a day is the owner's choice of 2026-11-04 ("nâng trần lên 20$ 1 ngày"). Raised to $100 a day on 2026-11-25 for Fable 5.2 (judge.fable) reviews (owner: "trần fable lên 100 đi").
+  - team_alias: rag-harness-judge
+    aliases: [judge.default, judge.fable]
+    guardrail_policy: standard
+    cache_mode: exact
+    max_budget: 100
+    budget_duration: 1d
+    rpm_limit: 120
+    # LiteLLM 1.106 reserves input + max_tokens per request before the call (parallel_request_limiter_v3) and refunds
+    # down to real usage only when it finishes. The harness sends max_tokens 16384, so 200000 admitted about twelve
+    # in-flight judge calls and then answered 429 with nothing sent; real use is ~400 tokens a call.
+    # 2026-11-25: raised to 120 rpm / 4M tpm after the Fable 5.2 rescore of the A4 baseline hit 429 (owner: run it all through).
+    tpm_limit: 4000000
+    keys:
+      - key_alias: rag-harness-judge
+        aliases: [judge.default, judge.fable]
+        max_budget: 100
+        budget_duration: 1d
+        duration: 90d
+
   # Template for the next team. `aliases` narrower than "*" is the point of
   # having separate teams at all.
   # - team_alias: team-abc
@@ -102,3 +146,5 @@ wildcard_excludes:
   - chat.fast
   - chat.critic
   - chat.strong
+  - judge.default
+  - judge.fable

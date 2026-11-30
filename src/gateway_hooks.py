@@ -23,6 +23,13 @@ from provider_policy import validate_request
 # Native config re-executes callback files; reuse the canonical telemetry SDK.
 from gateway_telemetry import handler as telemetry_handler
 
+# TEMP 2026-10-28 (owner: "gateway của microsoft tôi nghĩ off thử xem sao"): Presidio PII scan off to
+# test whether it blocks RAG Deep screening output. Content filter stays on. Delete to restore.
+PII_SCAN_OFF = True
+# TEMP 2026-10-29 (owner: "Tắt hẳn tạm"): content filter off too. With Presidio and both categories off,
+# RAG Deep screening output was still refused (content_blocked) by an unidentified secret-shape rule.
+# Every caller loses the secret-pattern block while this is set. Delete to restore.
+CONTENT_FILTER_OFF = True
 STRICT_MAX_BYTES = 2 * 1024 * 1024
 STRICT_TIMEOUT_SECONDS = 120
 POLICY_VERSION = "mandatory-v2"
@@ -193,6 +200,9 @@ def install_done_finish_guard():
     BaseModelResponseIterator._handle_string_chunk = handle
 
 
+# Judge aliases answer with the provider's model name so the RAG harness can record which model judged.
+RAW_MODEL_ALIASES = {"judge.default", "judge.fable"}
+
 class GatewayPolicyHook(CustomLogger):
     enforces_request_content = True
 
@@ -248,9 +258,9 @@ class GatewayPolicyHook(CustomLogger):
             memo = self.scan_memo() if secret_shapes else {}
             if text not in memo:
                 # Detector metadata stays private; no unmask maps or payload traces.
-                if secret_shapes:
+                if secret_shapes and not CONTENT_FILTER_OFF:
                     await content.apply_guardrail({"texts": [text]}, {}, "request")
-                memo[text] = await pii.check_pii(text, output_parse_pii=False, presidio_config=None, request_data={})
+                memo[text] = text if PII_SCAN_OFF else await pii.check_pii(text, output_parse_pii=False, presidio_config=None, request_data={})
             masked = memo[text]
             if reject_pii and masked != text:
                 raise HTTPException(400, "PII is not permitted in cloud embeddings")
@@ -299,7 +309,7 @@ class GatewayPolicyHook(CustomLogger):
         the SDK's session lock keeps one analyzer request in flight per process, so more analyzer WORKERS alone do not help.
         """
         context = client_request_context.get()
-        if context is None:
+        if context is None or PII_SCAN_OFF:
             return
         texts = []
         token = scan_dry_run.set(texts)
@@ -457,6 +467,11 @@ class GatewayPolicyHook(CustomLogger):
                 for bucket in {"metadata", "litellm_metadata"}.intersection(data) or {"metadata"}:
                     data.setdefault(bucket, {})[RETURN_RAW_MODEL_NAME_METADATA_KEY] = True
         else:
+            if data.get("model") in RAW_MODEL_ALIASES:
+                # The RAG harness checks the judge is not a Claude model from response.model; the restamped alias
+                # tells it nothing, so this alias, like embed.default, answers with the provider's model name.
+                for bucket in {"metadata", "litellm_metadata"}.intersection(data) or {"metadata"}:
+                    data.setdefault(bucket, {})[RETURN_RAW_MODEL_NAME_METADATA_KEY] = True
             if data.get("previous_response_id") or data.get("conversation") or data.get("background"):
                 raise HTTPException(400, "Stored or background context is not supported")
             prompt = data.get("prompt")
