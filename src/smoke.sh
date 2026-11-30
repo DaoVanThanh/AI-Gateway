@@ -8,7 +8,7 @@ set -u
 BASE="${GATEWAY_URL:-http://localhost:4000}"
 KEY="${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY}"
 AUTH="Authorization: Bearer ${KEY}"
-ALIASES=(claude sonnet gemini chat.fast chat.critic chat.strong embed.default embedding-nvidia)
+ALIASES=(claude sonnet gemini chat.fast chat.critic chat.strong judge.default embed.default embedding-nvidia)
 PASS=0; FAIL=0
 
 # One header file for the whole run, removed on any exit. req() previously called
@@ -249,13 +249,13 @@ fi
 
 # 5. BLOCK entities must be rejected, not cleaned up. 4111... is the standard
 #    Visa test number, not a real card.
-# chat.fast, not the removed worker alias, and no client-supplied guardrails field: the boundary refuses that as a
-#    control. A card is blocked before routing, so this costs nothing even though it names a billed alias.
-GC='{"model":"chat.fast","max_tokens":16,"messages":[{"role":"user","content":"Charge card 4111111111111111 please."}]}'
-GCB="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' -d "$GC" "$BASE/v1/chat/completions")"
-echo "$GCB" | grep -qi 'blocked\|violat\|guardrail\|"error"' \
+#    embedding-nvidia, priced at 0: when the guardrail is broken the card reaches a free model and this step fails
+#    without a bill. On chat.fast it was a billed call on 2026-11-11, with the guardrail switched off.
+GC='{"model":"embedding-nvidia","input":["Charge card 4111111111111111 please."]}'
+GCS="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' -d "$GC" "$BASE/v1/embeddings")"
+[ "$GCS" = 400 ] \
   && ok "CREDIT_CARD blocked" \
-  || bad "credit card was NOT blocked — pii_entities_config CREDIT_CARD: BLOCK is not taking effect"
+  || bad "credit card was NOT blocked (HTTP $GCS) — pii_entities_config CREDIT_CARD: BLOCK is not taking effect"
 
 say "observability: the telemetry chain must actually carry data (Phase 8)"
 # The whole section is guarded. These services are declared in docker-compose.yml but have never been started on

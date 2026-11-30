@@ -1,0 +1,5 @@
+# Scholarly text the content filter refuses as a secret. Synthetic: no refused RAG Deep output was kept, so each
+# line rebuilds one shape measured on real papers or RAG text (2026-11-30). One sample per line; `#` lines skipped.
+{"label": "direct", "fields": {"setup": "We evaluate the released checkpoint at commit 4f12aa8109dd0d758edc61f3273f32df84f5dcb8 of the official repository."}}
+{"label": "supporting", "fields": {"method": "Code is available at https://github.com/huggingface/transformers/blob/main/src/transformers/models/bert/modeling_bert.py"}}
+{"label": "direct", "fields": {"quality_metric": "Two reviewers applied the risk-of-bias-assessment checklist to every included trial."}}

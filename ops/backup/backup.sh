@@ -12,7 +12,7 @@ prefix="${PGDATABASE}_${PGSCHEMA}_"
 run_backup() {
     local final="$backup_dir/$prefix$(date -u +%Y%m%dT%H%M%S%N).dump"
     local partial="$final.partial"
-    if pg_dump --format=custom --no-owner --no-privileges --schema="$PGSCHEMA" --file="$partial" 2>/dev/null &&
+    if pg_dump --format=custom --no-owner --no-privileges --schema="$PGSCHEMA" --file="$partial" &&
        pg_restore --list "$partial" >/dev/null 2>&1 && [[ -s "$partial" ]]; then
         mv -- "$partial" "$final"
         # Rotate only this database/schema's completed copies, after success.
@@ -28,7 +28,10 @@ run_backup() {
     fi
 }
 if [[ "${1:-once}" == daily ]]; then
-    while true; do run_backup || true; sleep 86400; done
+    # A failed run (Postgres not up yet at boot) retries in 10 minutes instead of waiting a day.
+    while true; do
+        if run_backup; then sleep 86400; else sleep 600; fi
+    done
 else
     run_backup
 fi

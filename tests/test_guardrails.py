@@ -1927,3 +1927,25 @@ def test_person_is_not_among_the_entities_the_analyzer_is_asked_for(monkeypatch)
                 assert entities, "an unrestricted ask returns every entity the model knows, PERSON included"
                 assert "PERSON" not in entities
     asyncio.run(run())
+
+
+RAG_DEEP_REFUSED = [line for line in (__import__("pathlib").Path(__file__).with_name("fixtures") / "rag_deep_refused.txt")
+                    .read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+
+
+@pytest.mark.parametrize("text", RAG_DEEP_REFUSED, ids=lambda text: f"line{RAG_DEEP_REFUSED.index(text) + 3}")
+def test_scholarly_text_is_not_a_secret(monkeypatch, text):
+    """RAG Deep screening output was refused with content_blocked by a secret-shape rule (2026-10-29), so the filter
+    was switched off for every caller. Scholarly text -- a commit hash, a long repository path, a hyphenated method
+    name -- has to pass, while a real credential is still refused: the AWS documentation's example keys. A bare
+    40-character secret is no longer one; it has to carry its label (owner's decision, 2026-12-01)."""
+    from fastapi import HTTPException
+    async def run():
+        async with runtime(monkeypatch) as (_, hook):
+            for secret in ("aws_access_key_id = AKIAIOSFODNN7EXAMPLE",
+                           "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+                           "AWS Secret Access Key: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'"):
+                with pytest.raises(HTTPException):
+                    await hook.scan_text(secret)
+            assert await hook.scan_text(text) == text
+    asyncio.run(run())

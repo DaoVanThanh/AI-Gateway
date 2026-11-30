@@ -30,3 +30,9 @@ ops/rollout/drill.config.yaml
 # ignored is not enough if someone leaves a .bak beside it.
 *.bak
 *.local-backup
+# Any other env copy (.env.bak-embed-20261109 was not caught by *.bak); the template stays tracked.
+.env.*
+!.env.example
+
+# agent working notes, not part of the project
+.superpowers/

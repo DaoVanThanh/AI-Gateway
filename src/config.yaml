@@ -463,18 +463,27 @@ guardrails:
       default_on: false
       patterns:
         - {pattern_type: prebuilt, pattern_name: aws_access_key, action: BLOCK}
-        - {pattern_type: prebuilt, pattern_name: aws_secret_key, action: BLOCK}
         - {pattern_type: prebuilt, pattern_name: github_token, action: BLOCK}
         - {pattern_type: prebuilt, pattern_name: slack_token, action: BLOCK}
         - {pattern_type: prebuilt, pattern_name: generic_api_key, action: BLOCK}
+        # Not the prebuilt aws_secret_key: that one is any 40-character run, which a commit hash, a long
+        # repository path or base64 is, and it refused RAG Deep screening (2026-10-29). An AWS secret
+        # counts only with its label; a bare one passes (owner's decision, 2026-12-01).
+        - pattern_type: regex
+          name: aws_secret_key_labeled
+          pattern: '(?:aws[_ -]?secret(?:[_ -]?access)?[_ -]?key|secret[_ -]?access[_ -]?key)["'']?\s*[:=]\s*["'']?(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])'
+          action: BLOCK
+        # An `sk-` key needs a digit in its body, or a hyphenated term (ri|sk-of-bias-assessment) is a key.
+        # No word-start anchor: a key glued to padding must still match. ponytail: a hyphenated term with a
+        # number 16+ characters after `sk-` still matches; tighten if one is ever refused.
         - pattern_type: regex
           name: credentials
-          pattern: '(?i)(?:password|passwd|secret|api[_ -]?key)"?\s*[:=]\s*[^\s]{4,}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
+          pattern: '(?i)(?:password|passwd|secret|api[_ -]?key)"?\s*[:=]\s*[^\s]{4,}|sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
           action: BLOCK
-      # TEMP 2026-10-29 (owner: "Tắt 2 nhóm categories"): both off. harmful_child_safety blocks any
-      # standalone "cp" and "child + body/physical" in one sentence, which ML text (CP decomposition,
-      # child network) hits; it refused RAG Deep screening output after the provider had billed it.
-      # Secret patterns above stay on. Set enabled back to true to restore.
+      # Both off by decision, not temporarily (2026-10-29, kept 2026-12-01): they are keyword lists.
+      # harmful_child_safety blocks any standalone "cp" and "child + body/physical" in one sentence,
+      # which ML text (CP decomposition, child network) hits; it refused RAG Deep screening output
+      # after the provider had billed it.
       categories:
         - {category: harmful_child_safety, enabled: false, action: BLOCK}
         - {category: harmful_illegal_weapons, enabled: false, action: BLOCK}
