@@ -78,7 +78,7 @@ def validate_pricing(deployment: dict) -> None:
 
 # Public developer endpoints only; these are not NIM enterprise price claims.
 NVIDIA_CHAT = "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
-NVIDIA_EMBED = "nvidia_nim/nvidia/nemotron-3-embed-1b"
+NVIDIA_EMBED = "nvidia_nim/nvidia/nemotron-3.5-embed-1b"
 OPENROUTER_FREE = "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
 VERIFIED_MODELS = {
     NVIDIA_CHAT: {"mode": "chat", "litellm_provider": "nvidia_nim", "max_input_tokens": 1000000,

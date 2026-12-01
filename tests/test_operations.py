@@ -228,7 +228,7 @@ def test_free_and_local_exemptions_are_model_and_endpoint_scoped():
     from provider_policy import resolved_pricing
     for model, base in [
         ("nvidia_nim/nvidia/nemotron-3-super-120b-a12b", None),
-        ("nvidia_nim/nvidia/nemotron-3-embed-1b", "https://integrate.api.nvidia.com/v1"),
+        ("nvidia_nim/nvidia/nemotron-3.5-embed-1b", "https://integrate.api.nvidia.com/v1"),
         ("ollama/bge-m3", "http://host.docker.internal:41434"),
         ("ollama/bge-m3", "http://embed-egress:11434"),
     ]:
