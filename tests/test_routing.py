@@ -1,6 +1,6 @@
 """Routing behavior: typed fallback admission, load-balancing profiles, client disconnects and quota release.
 
-The `auto` alias is gone (owner decision; see docs/providers.md), and so are its tests. The replay adapter no longer
+The `auto` alias is gone, and so are its tests. The replay adapter no longer
 depends on it: it engages for any request that has an identity and a router, so no fixture needs to name a deployment
 `auto` to switch it on. A fixture that did would hide exactly the regression removing the alias caused."""
 import asyncio

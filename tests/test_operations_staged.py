@@ -11,7 +11,7 @@ import pytest
 
 pytestmark = pytest.mark.skipif(os.environ.get("STAGING_OPERATIONS_TEST") != "1", reason="Requires isolated operations stack")
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 SENTINELS = ["privacy-sentinel-private-prompt", "private-tool-argument", "raw-user-label", "sk-private-credential"]
 
 

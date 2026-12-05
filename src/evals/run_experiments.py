@@ -1,4 +1,4 @@
-"""Per-alias eval experiments via LangSmith (Phase 8).
+"""Per-alias eval experiments via LangSmith.
 
 Quality gating lives here, not in the gateway: before promoting a model change
 into an alias's primary deployment, run the candidate group against that alias's

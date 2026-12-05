@@ -113,7 +113,7 @@ guardrails:
     pii_entities_config:
       EMAIL_ADDRESS: MASK
       PHONE_NUMBER: MASK
-      # PERSON deliberately absent, as in src/config.yaml: see docs/upgrade-acceptance.md.
+      # PERSON deliberately absent, as in src/config.yaml.
       CREDIT_CARD: BLOCK
       IBAN_CODE: BLOCK
       VN_CCCD: MASK
@@ -129,7 +129,7 @@ guardrails:
     pii_entities_config:
       EMAIL_ADDRESS: MASK
       PHONE_NUMBER: MASK
-      # PERSON deliberately absent, as in src/config.yaml: see docs/upgrade-acceptance.md.
+      # PERSON deliberately absent, as in src/config.yaml.
       CREDIT_CARD: BLOCK
       IBAN_CODE: BLOCK
       VN_CCCD: MASK

@@ -1,33 +1,11 @@
-# LLM Gateway — LiteLLM Proxy stack (port 4000)
+# LLM Gateway: LiteLLM proxy stack (port 4000)
 #
-# Usage:
 #   cp .env.example .env        # fill in secrets first
-#   Follow docs/operations.md gates before production cutover.
-#   # Phase guardrails (Presidio PII):
-#   docker compose --profile guardrails up -d
+#   docker compose up -d
 #
-# Postgres + Redis are NOT in this compose file. Set DATABASE_URL / REDIS_URL in .env.
-#
-# On this machine they are ALSO DOCKER CONTAINERS, in a different compose project
-# (verified 2026-08-01):
-#   pgvector  pgvector/pgvector:pg17     project "everything"  D:\Everything\docker-compose.yml
-#   redis     redis/redis-stack:latest   project "everything"  (service name: redis-stack)
-# They publish 5432 / 6379 on the host, which is why host.docker.internal reaches
-# them and why they read as host services from in here. They are not.
-#
-# CONSEQUENCE, learned the hard way: stopping or restarting Docker takes the
-# DATABASE down together with the gateway. Both carry restart: unless-stopped, so
-# they return after a crash — but NOT after anything that stops them deliberately
-# (`docker desktop stop`, `docker stop`). After such a restart:
-#   docker start pgvector redis     # BEFORE docker compose up -d
-# Otherwise the gateway boots, fails database connection against
-# host.docker.internal:5432, and sits unhealthy while looking like a config fault.
-#
-# The spend ledger and every virtual key live in the docker volume
-# everything_pgvector_data — inside Docker's data disk, not on any path a
-# host-level file backup would see. See PRODUCTION-ARCHITECTURE.md B7.
-#
-# If they ever move onto the same compose network, uncomment the `networks:` blocks.
+# Postgres and Redis are not in this file: set DATABASE_URL / REDIS_URL in .env. When they run as containers
+# on the same host, start them before this stack; otherwise the gateway boots, fails its database connection
+# and sits unhealthy while looking like a config fault.
 
 # Shared log rotation — without a limit Docker json-file logs grow unbounded
 # and fill the disk. Applied to every service via `logging: *default-logging`.
@@ -101,7 +79,6 @@ services:
       start_period: 30s
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   backup:
     image: postgres:17-bookworm
@@ -142,7 +119,6 @@ services:
       - "127.0.0.1:9090:9090"
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   alertmanager:
     image: prom/alertmanager:v0.27.0
@@ -158,7 +134,6 @@ services:
       - "127.0.0.1:9093:9093"
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   grafana:
     image: grafana/grafana:11.1.0
@@ -185,7 +160,6 @@ services:
       - prometheus
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   # Spend ledger growth and connection-pool pressure. DB and Redis are external,
   # so the exporters reach them the same way the gateway does.
@@ -193,10 +167,8 @@ services:
     image: prometheuscommunity/postgres-exporter:v0.15.0
     container_name: llm-postgres-exporter
     environment:
-      # Split form on purpose. Reusing DATABASE_URL does not work here: it carries
-      # ?schema=litellm (a Prisma-only parameter that lib/pq rejects) and the
-      # password contains '@', which needs URL-encoding inside a DSN. These three
-      # variables take raw values.
+      # Split form on purpose: DATABASE_URL carries ?schema=litellm (a Prisma-only parameter that lib/pq
+      # rejects) and a URL-encoded password. These three variables take raw values.
       DATA_SOURCE_URI: ${DB_HOST:-host.docker.internal}:${DB_PORT:-5432}/${DB_DATABASE:-llm_gateway}?sslmode=disable
       DATA_SOURCE_USER: ${DB_USER}
       DATA_SOURCE_PASS: ${DB_PASSWORD}
@@ -204,7 +176,6 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   redis-exporter:
     image: oliver006/redis_exporter:v1.62.0
@@ -217,9 +188,8 @@ services:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
-  # ---- Traces and logs (Phase 8) ----
+  # ---- Traces and logs ----
   # The gateway's /metrics endpoint is enterprise-gated on the pinned LiteLLM, so
   # the free route to gateway metrics runs through here: spans -> collector ->
   # spanmetrics -> Prometheus. Traces also land in Tempo, logs in Loki, and both
@@ -243,7 +213,6 @@ services:
       - tempo
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   tempo:
     image: grafana/tempo:2.10.6
@@ -260,7 +229,6 @@ services:
       - "4317"   # OTLP gRPC <- otel-collector, in-network only
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   loki:
     image: grafana/loki:3.7.3
@@ -275,11 +243,8 @@ services:
       - "127.0.0.1:3100:3100"
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
-  # Log shipper. Promtail reached end of life in March 2026; Alloy is the
-  # supported successor and keeps the docker service discovery that labels each
-  # line with its container name.
+  # Log shipper. Alloy keeps the docker service discovery that labels each line with its container name.
   alloy:
     image: grafana/alloy:v1.17.1
     container_name: llm-alloy
@@ -297,12 +262,9 @@ services:
       - loki
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
-  # ---- TLS edge (Phase 9) ----
-  # Single node, so this is not a load balancer — it is the TLS terminator, and
-  # it exists now so that reaching the gateway from a second machine is a port
-  # change rather than untested new config. See ops/caddy/Caddyfile.
+  # ---- TLS edge ----
+  # Single node, so this is the TLS terminator, not a load balancer. See ops/caddy/Caddyfile.
   caddy:
     image: caddy:2.11.4-alpine
     container_name: llm-caddy
@@ -320,7 +282,6 @@ services:
       - litellm
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   # embed.default's way out to the bge-m3 sandbox: adds the bearer token LiteLLM's
   # ollama embedding path cannot send. See ops/embed-egress/Caddyfile.
@@ -336,9 +297,7 @@ services:
     logging: *default-logging
 
   # ---- PII guardrail backends ----
-  # No longer behind a profile: a guardrail that has to be remembered at start-up
-  # is a guardrail that is off. The guardrails themselves stay default_on: false
-  # in src/config.yaml until their latency has been measured (see README).
+  # Always on: a guardrail that has to be remembered at start-up is a guardrail that is off.
   # Tags verified against https://mcr.microsoft.com/v2/presidio-analyzer/tags/list
   presidio-analyzer:
     image: mcr.microsoft.com/presidio-analyzer:2.2.362
@@ -363,7 +322,6 @@ services:
       start_period: 90s
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
   presidio-anonymizer:
     image: mcr.microsoft.com/presidio-anonymizer:2.2.362
@@ -378,7 +336,6 @@ services:
       start_period: 30s
     restart: unless-stopped
     logging: *default-logging
-    # networks: [infra]
 
 volumes:
   gateway_backups:
@@ -392,8 +349,3 @@ volumes:
   caddy_data:
   caddy_config:
 
-# If existing postgres/redis live in another compose project's network:
-# networks:
-#   infra:
-#     external: true
-#     name: <existing-network-name>

@@ -25,7 +25,7 @@ from uuid import uuid4
 import httpx
 
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 PROJECT = "gateway-upgrade-stage"
 GATEWAY = PROJECT + "-litellm-1"
 POSTGRES = PROJECT + "-postgres-1"
@@ -36,8 +36,8 @@ HOT = 5  # warmed prompts and warmed embedding inputs per key
 
 # weight, expected HTTP status, spend-ledger rows, priced calls billed, rows that are cache hits.
 # These numbers are the contract the ledger is held to; every one was checked against a live run, none are guessed.
-# The weights are percentages and sum to 100. The `auto` alias (a classifier that routed to claude or sonnet) was removed by
-# owner decision; the 8 points it carried went to chat_claude, so the share of priced calls (44) is unchanged.
+# The weights are percentages and sum to 100. The `auto` alias (a classifier that routed to claude or sonnet) was removed;
+# the 8 points it carried went to chat_claude, so the share of priced calls (44) is unchanged.
 S = namedtuple("S", "weight status rows priced hits")
 SCENARIOS = {
     "chat_miss":           S(26, 200, 1, 1, 0),  # gemini, unique prompt, temperature 0: miss then store

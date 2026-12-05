@@ -1553,7 +1553,7 @@ def test_anthropic_messages_on_a_bridged_alias_reaches_the_provider(monkeypatch)
     asyncio.run(run())
 
 
-# ---- `auto` was removed by owner decision: a client that still sends it gets a 4xx, never another model -------------
+# ---- `auto` was removed: a client that still sends it gets a 4xx, never another model -------------
 def shipped_router(base=None):
     """A Router over the shipped src/config.yaml deployments of the two explicit Anthropic aliases (fake key; `base` is
     the local provider fixture). Nothing in it is named `auto`."""
@@ -1938,7 +1938,7 @@ def test_scholarly_text_is_not_a_secret(monkeypatch, text):
     """RAG Deep screening output was refused with content_blocked by a secret-shape rule (2026-10-29), so the filter
     was switched off for every caller. Scholarly text -- a commit hash, a long repository path, a hyphenated method
     name -- has to pass, while a real credential is still refused: the AWS documentation's example keys. A bare
-    40-character secret is no longer one; it has to carry its label (owner's decision, 2026-12-01)."""
+    40-character secret is no longer one; it has to carry its label."""
     from fastapi import HTTPException
     async def run():
         async with runtime(monkeypatch) as (_, hook):

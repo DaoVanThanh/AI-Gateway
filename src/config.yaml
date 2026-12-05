@@ -1,24 +1,8 @@
-# LiteLLM Proxy config — translated from the legacy gateway, whose tree was removed on 2026-10-24
-# and lives in git history (legacy/src/config/gateway.yaml before that commit).
-#
-# Alias topology (changed from the legacy strict-chain layout):
-#   - every alias group holds ALL providers that can serve it, as separate
-#     deployments of the same model_name -> the router load balances between them
-#     and retries across providers inside the group
-#   - `weight` encodes preference (3 = preferred, 1 = spillover)
-#   - the old <alias>-fb1 groups are gone; cross-group fallback is now only
-#     default_fallbacks / context_window_fallbacks / content_policy_fallbacks.
-#     Consequence: a team's `models` allowlist no longer needs -fb* entries.
-# RPM/concurrency: per-provider budgets are UNCHANGED, only regrouped
-#   those budgets belonged to groups removed on 2026-10-24; nothing draws on them now
-#   vertex: DISABLED (no Google account yet) — add as a third deployment per group
-# Phases (see README.md): sections marked "Phase 5"/"Phase 6" stay commented until enabled.
+# LiteLLM proxy config: the model list and the gateway policy.
+# Each alias is a single deployment and clients name the model they want; nothing is routed automatically.
 
 model_list:
-  # Clients choose their model explicitly: there is no classifier and no `auto` alias.
-  # The routing code remains in gateway_routing for the business-alias fallbacks.
-  # Optional Gemini remains available; the active profile needs only the Anthropic key.
-  # Verified 2026-10-20: https://platform.claude.com/docs/en/models/sonnet-5-5/overview
+  # Prices verified 2026-10-20: https://platform.claude.com/docs/en/models/sonnet-5-5/overview
   - model_name: sonnet
     litellm_params:
       model: anthropic/claude-sonnet-5-5
@@ -33,8 +17,7 @@ model_list:
       cache_read_input_token_cost: 0.0000001
       max_input_tokens: 1000000
       max_output_tokens: 128000
-  # Official provider aliases, deliberately outside legacy provider fallback groups.
-  # Verified 2026-10-19: https://platform.claude.com/docs/en/models/haiku-5-5/overview
+  # Prices verified 2026-10-19: https://platform.claude.com/docs/en/models/haiku-5-5/overview
   - model_name: claude
     litellm_params:
       model: anthropic/claude-haiku-5-5
@@ -55,25 +38,9 @@ model_list:
       max_input_tokens: 1000000
       max_output_tokens: 128000
 
-  # https://ai.google.dev/gemini-api/docs/latest-model (verified 2026-10-19).
-  # Introductory rates expire 2026-12-31; provider_policy blocks stale pricing.
-  # RAG's chat aliases, added 2026-10-22 for the academic assistant. One deployment each, straight to Anthropic with
-  # the base named so a client can pin the provider from x-litellm-model-api-base. No fallback list names them and
-  # num_retries/cooldown_time are zero, so one request is at most one upstream call: RAG holds its own budget
-  # reservation per attempt and cannot reconcile a call it never asked for. Prices sit in model_info, not in
-  # litellm_params, because a price in litellm_params is re-registered without its rates by a /v1/completions call
-  # and every later /v1/responses on that deployment then bills zero (the xfail in tests/test_acceptance_endpoints.py).
-  # DO NOT give these a fallback, and do not make them cacheable. The client settles at table price for exactly one
-  # upstream call and fails closed unless x-gateway-attempts is exactly "1": a fallback can land on another
-  # deployment, provider or region, which is a consent breach on their side, and a cached answer would settle a
-  # charge for zero calls. Either change breaks a caller that is behaving correctly, so it is a design change on
-  # both sides rather than an edit here (agreed with the RAG session, 2026-10-24).
-  # judge.default: the RAG harness's labelling judge (W5, owner 2026-11-04). It must not be a Claude model, so it
-  # is OpenAI and, like chat.*, has no fallback and no retry: one request is one upstream call.
-  # gpt-6.1-sol (owner's choice, 2026-11-04) verified on https://developers.openai.com/api/docs/models/gpt-6.1-sol,
-  # https://developers.openai.com/api/docs/pricing and in LiteLLM 1.106.0's cost map (litellm_provider openai,
-  # $2 / $10 per million tokens; above 272K input tokens $4 / $15 for the whole request). It is a reasoning model:
-  # reasoning tokens count against max_tokens, which is why it is 16384, the value the RAG harness sends.
+  # judge.default: an evaluation judge that must not be a Claude model. Like chat.* below it has no fallback and
+  # no retry, so one request is one upstream call. gpt-6.1-sol is a reasoning model: reasoning tokens count
+  # against max_tokens. Prices verified 2026-11-04: https://developers.openai.com/api/docs/pricing
   - model_name: judge.default
     litellm_params:
       model: openai/gpt-6.1-sol
@@ -91,11 +58,8 @@ model_list:
       output_cost_per_token_above_272k_tokens: 0.000015
       max_input_tokens: 922000
       max_output_tokens: 128000
-  # judge.fable: Claude Fable 5.2 reviews the golden labels gpt-6.1-sol wrote (owner 2026-11-25; the same-family
-  # rule was dropped by the owner on 2026-11-24). Same contract as judge.default: one request, one upstream call.
-  # Model id and $8 / $40 per million tokens, 1M context, 128K output: claude-api skill model table (cached
-  # 2026-11-03), checked 2026-11-25; the key lists claude-fable-5-2 on GET /v1/models (2026-11-25). Fable rejects
-  # temperature/top_p/top_k and disabled thinking with a 400; the harness sends none of them.
+  # judge.fable: a second judge on Claude Fable 5.2, with the same one-request, one-call contract. Fable rejects
+  # temperature, top_p, top_k and disabled thinking with a 400. Prices verified 2026-11-25.
   - model_name: judge.fable
     litellm_params:
       model: anthropic/claude-fable-5-2
@@ -111,6 +75,12 @@ model_list:
       output_cost_per_token: 0.00004
       max_input_tokens: 1000000
       max_output_tokens: 128000
+  # chat.fast, chat.critic, chat.strong: one deployment each, straight to Anthropic, with api_base named so a
+  # client can pin the provider from x-litellm-model-api-base. No fallback, no retry and no cache: the caller
+  # reserves budget per attempt and fails closed unless x-gateway-attempts is exactly "1". A fallback could land
+  # on another provider or region, and a cached answer would settle a charge for zero calls.
+  # Prices sit in model_info, not litellm_params: a price in litellm_params is re-registered without its rates by
+  # a /v1/completions call, and every later /v1/responses on that deployment then bills zero.
   - model_name: chat.fast
     litellm_params:
       model: anthropic/claude-haiku-5-5
@@ -172,11 +142,9 @@ model_list:
       cache_read_input_token_cost: 0.0000001
       max_input_tokens: 1000000
       max_output_tokens: 128000
-  # ---- Google, commented out 2026-10-24 ----
-  # No GOOGLE_API_KEY or GEMINI_API_KEY is set on this deployment and the gateway runs on Anthropic, so these
-  # two groups resolved to nothing and every check against them reported a provider that is simply not here.
-  # Uncomment both, and the model_group_alias below, when a key exists; nothing else has to change. The paid
-  # runner's gemini steps and the cross-provider credential test went with them, and come back the same way.
+  # Google. Without a Gemini key this alias is listed but unusable.
+  # Introductory rates expire 2026-12-31; provider_policy refuses stale pricing.
+  # https://ai.google.dev/gemini-api/docs/latest-model (verified 2026-10-19)
   - model_name: gemini
     litellm_params:
       model: gemini/gemini-3.8-flash
@@ -189,81 +157,18 @@ model_list:
       cache_read_input_token_cost: 0.000000075
       max_input_tokens: 1048576
       max_output_tokens: 65536
-  # Two deployments under ONE model_name is what produces load balancing. The old
-  # layout put the second provider in a separate supervisor-fb1 group, so every
-  # group held exactly one deployment and no routing_strategy could balance
-  # anything. `weight` biases traffic; num_retries then retries on the OTHER
-  # deployment, which is the cross-provider failover the -fb1 group used to give.
-  # Per-provider rpm budget is unchanged (openrouter 15, nvidia 40).
-
-  # - model_name: supervisor
-  #   litellm_params:
-  #     model: vertex_ai/gemini-3-flash-preview
-  #     vertex_project: os.environ/VERTEX_PROJECT_ID
-  #     vertex_location: os.environ/VERTEX_LOCATION
-  #     vertex_credentials: /app/secrets/vertex-sa.json
-  #     temperature: 0.2
-  #     weight: 1
-  #     rpm: 15
-  #     max_parallel_requests: 2
-  #     timeout: 45
-  #     stream_timeout: 30
-  #     input_cost_per_token: 0.0000001
-  #     output_cost_per_token: 0.0000004
-
   # ---------------- embeddings ----------------
-  # Needed by app-side RAG (the app owns its vector store; the gateway just serves
-  # the embedding call, so RAG traffic gets the same budget and spend tracking as
-  # chat) and by semantic caching if that is ever switched on.
-  # EMBEDDINGS ARE NOT INTERCHANGEABLE. Unlike the chat aliases above, these must
-  # NEVER be load balanced or failed over between providers: each model produces
-  # vectors in its own space with its own dimension count. Indexing a corpus with
-  # one and querying with another returns plausible garbage, silently, with no
-  # error anywhere. So each model gets its own single-deployment group and the
-  # caller picks one explicitly.
-  #
-  # Switching model = re-embedding the whole corpus. Record which alias produced
-  # each collection; the vectors themselves do not say.
-  #
-  # `embedding` is a pointer, defined in router_settings.model_group_alias below.
-  # Changing the default is a one-line edit there -- subject to the re-index above.
-  #
-  # Dimensions measured 2026-08-01 by calling each provider directly:
-  #   gemini-embedding-001   3072 native, truncatable to 768/1536 (Matryoshka)
-  #   gemini-embedding-2     3072 native
-  #   nemotron-3-embed-1b    2048 - GONE 2026-12-01, NVIDIA returns 410
-  #   nemotron-3.5-embed-1b  2048 (measured 2026-12-01; asymmetric, input_type required)
-  #   nv-embed-v1            4096
-  #   text-embedding-004     GONE - Google returns 404
-  # - model_name: embedding-google
-  #   litellm_params:
-  #     model: gemini/gemini-embedding-001
-  #     api_key: os.environ/GEMINI_API_KEY
-  #     # Matryoshka truncation: 1536 keeps most of the quality at half the storage
-  #     # of 3072. VERIFY it survives the gateway -- drop_params: true silently
-  #     # discards this if LiteLLM does not map it to Google's outputDimensionality,
-  #     # and you would get 3072-wide vectors without being told. smoke.sh asserts it.
-  #     dimensions: 1536
-  #     rpm: 20
-  #     max_parallel_requests: 4
-  #     timeout: 30
-  #     # NO explicit pricing here, deliberately. gemini-embedding-001 is a PAID
-  #     # model — LiteLLM's own cost map carries input_cost_per_token 1.5e-07.
-  #     # Writing 0.0 overrides that, embedding spend records as $0, and any budget
-  #     # covering embeddings silently never fires. That is exactly the D1 defect
-  #     # the pricing guard in src/smoke.sh exists to catch, and it caught it: the
-  #     # zeros arrived as a copy-paste when Google embeddings were added.
-  #     # Omitting the keys lets the cost map price it. Verify:
-  #     #   curl -s $BASE/model/info -H "Authorization: Bearer $KEY" \
-  #     #     | jq '.data[] | select(.model_name=="embedding-google") | .model_info.input_cost_per_token'
+  # Embedding models are not interchangeable: each produces vectors in its own space and dimension count, so
+  # they are never load balanced or failed over. Each model is its own single-deployment alias and the caller
+  # picks one. Switching model means re-embedding the corpus.
+  # Dimensions measured against each provider: nemotron-3.5-embed-1b 2048 (2026-12-01), bge-m3 1024.
 
   - model_name: embedding-nvidia
     litellm_params:
       model: nvidia_nim/nvidia/nemotron-3.5-embed-1b
       api_key: os.environ/NVIDIA_NIM_API_KEY
-      # The 3.5 model is asymmetric and answers 400 without input_type; input_type is not a
-      # client field, so the deployment sends `query`. Indexing documents needs `passage`:
-      # give that its own deployment rather than changing this one.
+      # The model is asymmetric and answers 400 without input_type, which is not a client field, so the
+      # deployment sends `query`. Indexing documents needs `passage`: give that its own deployment.
       input_type: query
       rpm: 20
       max_parallel_requests: 4
@@ -271,20 +176,13 @@ model_list:
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
 
-  # embed.default: the alias the RAG project calls (its ADR 0009). Self-hosted bge-m3 on
-  # the Ollama container of the RAG compose profile `models`, published on host
-  # 127.0.0.1:41434 and reached here via host.docker.internal. Local model, so the
-  # 0.0 pricing is real, not the D1 copy-paste defect; smoke.sh exempts ^ollama/.
-  # Local preflight 2026-10-19 verified BGE-M3 digest below and 1024 dimensions.
-  # 2026-11-02: moved to Ollama 0.40.13 in a Docker sandbox (same digest). LiteLLM's
-  # ollama embedding path sends no headers, so the bearer token is added by the
-  # embed-egress sidecar (ops/embed-egress/Caddyfile, docker-compose.yml).
-  # Rollback: swap api_base back to the commented local line and restart the gateway.
+  # embed.default: self-hosted bge-m3 on Ollama, 1024 dimensions. A local model, so the 0.0 pricing is real.
+  # The ollama embedding path sends no headers, so the embed-egress sidecar adds the bearer token
+  # (ops/embed-egress/Caddyfile).
   - model_name: embed.default
     litellm_params:
       model: ollama/bge-m3
       api_base: http://embed-egress:11434
-      # api_base: http://host.docker.internal:41434
       timeout: 30
       input_cost_per_token: 0.0
       output_cost_per_token: 0.0
@@ -293,15 +191,9 @@ model_list:
       cache_revision: 7907646426070047a77226ac3e684fbbe8410524f7b4a74d02837e43f2146bab
 
   # ---------------- wildcard passthrough ----------------
-  # This is what makes "one OpenAI-shaped API for 100+ providers" true here:
-  # openrouter is itself an aggregator, so a single key reaches hundreds of models
-  # without declaring each one.
-  #
-  # Wildcards have NO load balancing, NO fallback and NO pricing. They are for
-  # experiments and one-offs; production traffic belongs behind a named alias.
-  # src/bootstrap_teams.py excludes any group containing "*" from the "*" alias
-  # expansion, so a team cannot be granted these by accident -- list them by hand
-  # in teams.yaml if a team genuinely needs one.
+  # One key reaches every model the aggregator offers without declaring each one. Wildcards have no load
+  # balancing, no fallback and no pricing: they are for experiments. bootstrap_teams.py leaves any group
+  # containing "*" out of the "*" expansion, so a team gets one only when teams.yaml lists it by name.
   - model_name: "openrouter/*"
     litellm_params:
       model: "openrouter/*"
@@ -312,114 +204,54 @@ model_list:
       model: "nvidia_nim/*"
       api_key: os.environ/NVIDIA_NIM_API_KEY
 
-# PRICING RULE — do not skip this when adding a deployment.
-# Spend tracking multiplies tokens by input_cost_per_token / output_cost_per_token.
-# Leaving them 0.0 on a PAID model makes spend $0, which means every max_budget on
-# a key or team silently never triggers. Genuinely free models keep 0.0.
-# Use the per-TOKEN keys only: *_per_million_tokens is forwarded to the provider on
-# v1.77.7 and produces confusing 400s. The commented vertex block above is a
-# correctly-priced example. src/smoke.sh asserts this rule (needs jq).
+# Pricing rule for a new deployment: spend is tokens times input_cost_per_token / output_cost_per_token, so
+# 0.0 on a paid model records $0 and no max_budget ever triggers. Only free and local models keep 0.0.
+# Use the per-token keys. src/smoke.sh asserts this rule (needs jq).
 
 router_settings:
-  # Distribute by remaining rpm/tpm headroom -- "how busy is this deployment".
-  # LiteLLM's own prod guidance prefers simple-shuffle for multi-instance because
-  # usage-based costs one extra Redis round-trip per request. Free tiers here are
-  # capped by rpm, so respecting quota is worth that round-trip. Re-measure after
-  # Phase 3 has p99 numbers, then pick deliberately:
-  #   simple-shuffle          -> weighted random, cheapest, ignores quota
-  #   latency-based-routing   -> lowest p50; needs routing_strategy_args below
-  #   cost-based-routing      -> cheapest first; MEANINGLESS while pricing is 0.0
-  #   least-busy              -> fewest in-flight requests
+  # Distribute by remaining rpm/tpm headroom. It costs one Redis round trip per request, which is worth it
+  # where providers are capped by rpm.
   routing_strategy: usage-based-routing-v2
   routing_strategy_args: {ttl: 60}
   # Router state (rpm/tpm counters, cooldowns) shared across processes. Mandatory
   # before running a second replica, or each replica counts rpm on its own and
   # they jointly blow through the provider quota.
   redis_url: os.environ/REDIS_URL
-  # Filters out deployments that are rate-limited or whose context window is too
-  # small. Context filtering needs model_info.max_input_tokens per deployment.
-  # TODO: fill those in from the real context windows, then context_window_fallbacks
-  # can trigger before the call instead of after the provider errors. Get them via:
-  #   curl -s $BASE/model/info -H "Authorization: Bearer $LITELLM_MASTER_KEY" | jq '.data[].model_info'
+  # Filters out deployments that are rate-limited or whose context window is too small.
   enable_pre_call_checks: true
-  # THE embedding selector. Clients call "embedding"; this decides which model
-  # actually serves it. Switching the target is one line here -- but every vector
-  # already stored was produced by the OLD model and cannot be queried with the
-  # new one, so a switch means re-embedding the corpus. Bump the collection name
-  # on the app side at the same time so a half-migrated index is impossible.
-  # Commented out with the Google groups above; `embedding` pointed at embedding-google.
-  # model_group_alias:
-  #   embedding: embedding-google
-  # The adapter re-enters native auth/quotas for each of at most three attempts.
-  # Provider transport retries are also disabled by the mandatory prehook.
+  # The replay adapter re-enters native auth and quotas for each of at most three attempts, so the router
+  # itself never retries.
   num_retries: 0
   retry_after: 1
-  # legacy breaker.failure_threshold / cooldown_seconds. Safe now: cooling one
-  # deployment down leaves the group's other deployment serving, whereas before
-  # it took the whole single-deployment group offline for 60s.
+  # A deployment that fails this often is cooled down.
   allowed_fails: 4
   cooldown_time: 60
-  # Only the probe has a chain now. The supervisor/worker/router/summarizer groups
-  # were removed on 2026-10-24 -- nothing had called them since 2026-08-01, and the
-  # free tiers behind them had stopped working anyway: NVIDIA answers 404 because the
-  # account has no entitlement to invoke any of its models, and the OpenRouter free
-  # quota is 50 requests a day. They also made the three surviving chains pass through
-  # a dead alias before reaching a paid one. The context-window and content-policy
-  # lists held only those groups, so they are gone rather than left empty.
-  # Gateway adapter executes these finite lists through native auth/quotas on
-  # every attempt. Explicit claude/gemini aliases have no cross-provider list.
-  # No fallbacks. The four business groups that had chains were removed on 2026-10-24, and the probe that proved
-  # fallback still worked went with them the same day: its fb1 target was the NVIDIA model this account cannot
-  # invoke, so the probe answered 500 and the chain it demonstrated had been dead for some time. A probe that always
-  # fails is worse than no probe -- it reads as configured. Restoring fallback needs a second provider that answers.
+  # No fallbacks: restoring one needs a second provider that actually answers.
 
 litellm_settings:
   set_verbose: False         # required off in production
-  json_logs: true            # structured stdout so Loki/Promtail can parse it (Phase 8)
+  json_logs: true            # structured stdout so Loki/Promtail can parse it
   drop_params: false         # reject unsupported parameters; never silently change intent
-  request_timeout: 120       # legacy gateway.request_timeout_seconds
+  request_timeout: 120       # whole-request deadline, seconds
   cache: true
   cache_params:
     type: redis
     url: os.environ/REDIS_URL   # explicit — without this the cache client may default to localhost INSIDE the container
     namespace: "litellm.response_cache"
-    ttl: 3600                # legacy cache.default_ttl_seconds / router alias ttl
-    # aembedding/embedding included: embeddings are deterministic, so caching them
-    # is a large saving when the app re-indexes a RAG corpus over the same chunks.
+    ttl: 3600                # seconds
+    # Embeddings are deterministic, so caching them pays when a corpus is re-indexed.
     supported_call_types: ["acompletion", "completion", "aembedding", "embedding"]
-  # Mandatory hook composes bounded L1 + native Redis exact; semantic is team-admin
-  # opt-in and requires SEMANTIC_REDIS_URL (DB0), SEMANTIC_OLLAMA_URL (local only).
-  # NO "prometheus" here. It is ENTERPRISE-gated on this pinned version -- the
-  # proxy logs this on every boot and serves no metrics:
-  #   "Prometheus metrics are only available for premium users. You must be a
-  #    LiteLLM Enterprise user to use this feature."
-  # (The docs on main show it as open-source, so the gating changed at some
-  # release. Do not re-add it from documentation alone; check the boot log.)
-  # Free substitutes, in order of preference:
-  #   1. LiteLLM_SpendLogs in Postgres -- one row per request with latency,
-  #      tokens, spend, cache_hit. Already a Grafana datasource.
-  #   2. "otel" callback -> OTel Collector -> Prometheus/Tempo/Datadog (Phase 8).
-  #   3. Set LITELLM_LICENSE and re-add "prometheus".
-  #
-  # Native callback seam exports only allowlisted metadata; no payload callback.
+  # The mandatory hook composes a bounded in-process cache with Redis exact match; semantic caching is a
+  # per-team opt-in and needs SEMANTIC_REDIS_URL and SEMANTIC_OLLAMA_URL.
+  # No "prometheus" callback: it is enterprise-gated on this pinned version. Metrics come from OTel spans
+  # and from LiteLLM_SpendLogs in Postgres instead.
+  # The callbacks export allowlisted metadata only, never payloads.
   callbacks: [gateway_hooks.proxy_handler_instance, gateway_hooks.telemetry_handler]
   turn_off_message_logging: true
   suppress_debug_info: true
   # Optional external telemetry must not export prompts/completions.
   success_callback: []
   failure_callback: []
-  # --- prompt injection heuristics: NOT enabled, deliberately ---
-  # docs.litellm.ai/docs/proxy/prompt_injection returns 404, so there is no
-  # current evidence this is available (or still named this) in the open-source
-  # build. Enabling a callback that does not exist can stop the proxy booting,
-  # and one that silently no-ops is worse: it reads as protection that is not
-  # there. Confirm against the pinned build before uncommenting:
-  #   docker compose exec litellm python -c \
-  #     "from litellm.proxy.hooks.prompt_injection_detection import _OPTIONAL_PromptInjectionDetection; print('available')"
-  # callbacks: [gateway_hooks.proxy_handler_instance, "prometheus", "detect_prompt_injection"]
-  # prompt_injection_params:
-  #   heuristics_check: true
-  #   similarity_check: true
 
 # Native detectors are invoked by the mandatory callback with trusted policy.
 # Never register these independently as default-on: local vectors must stay intact,
@@ -434,12 +266,10 @@ guardrails:
       pii_entities_config:
         EMAIL_ADDRESS: MASK
         PHONE_NUMBER: MASK
-        # PERSON is deliberately absent. The analyzer ships the English spaCy model, which scores
-        # ordinary Vietnamese words as PERSON at 0.85 -- the same confidence it gives a real name --
-        # so no threshold separates them and masking rewrote ordinary Vietnamese text. Every entity
-        # here is regex with context words and is language-independent; PERSON was the only NLP one.
-        # Restoring it needs a Vietnamese NLP model in the analyzer, not this line. Evidence and the
-        # owner's decision of 2026-10-24: docs/upgrade-acceptance.md.
+        # PERSON is deliberately absent. The analyzer ships the English spaCy model, which scores ordinary
+        # Vietnamese words as PERSON at 0.85, the same confidence it gives a real name, so no threshold
+        # separates them. Every entity here is regex with context words and is language-independent.
+        # Restoring PERSON needs a Vietnamese NLP model in the analyzer.
         CREDIT_CARD: BLOCK
         IBAN_CODE: BLOCK
         VN_CCCD: MASK
@@ -471,24 +301,21 @@ guardrails:
         - {pattern_type: prebuilt, pattern_name: github_token, action: BLOCK}
         - {pattern_type: prebuilt, pattern_name: slack_token, action: BLOCK}
         - {pattern_type: prebuilt, pattern_name: generic_api_key, action: BLOCK}
-        # Not the prebuilt aws_secret_key: that one is any 40-character run, which a commit hash, a long
-        # repository path or base64 is, and it refused RAG Deep screening (2026-10-29). An AWS secret
-        # counts only with its label; a bare one passes (owner's decision, 2026-12-01).
+        # Not the prebuilt aws_secret_key: that one is any 40-character run, which a commit hash, a long path
+        # or base64 also is. An AWS secret counts only with its label; a bare one passes.
         - pattern_type: regex
           name: aws_secret_key_labeled
           pattern: '(?:aws[_ -]?secret(?:[_ -]?access)?[_ -]?key|secret[_ -]?access[_ -]?key)["'']?\s*[:=]\s*["'']?(?<![A-Za-z0-9/+=])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])'
           action: BLOCK
-        # An `sk-` key needs a digit in its body, or a hyphenated term (ri|sk-of-bias-assessment) is a key.
-        # No word-start anchor: a key glued to padding must still match. ponytail: a hyphenated term with a
-        # number 16+ characters after `sk-` still matches; tighten if one is ever refused.
+        # An `sk-` key needs a digit in its body, or a hyphenated term (ri|sk-of-bias-assessment) reads as a key.
+        # No word-start anchor: a key glued to padding must still match. Known limit: a hyphenated term with a
+        # number 16+ characters after `sk-` still matches.
         - pattern_type: regex
           name: credentials
           pattern: '(?i)(?:password|passwd|secret|api[_ -]?key)"?\s*[:=]\s*[^\s]{4,}|sk-(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----'
           action: BLOCK
-      # Both off by decision, not temporarily (2026-10-29, kept 2026-12-01): they are keyword lists.
-      # harmful_child_safety blocks any standalone "cp" and "child + body/physical" in one sentence,
-      # which ML text (CP decomposition, child network) hits; it refused RAG Deep screening output
-      # after the provider had billed it.
+      # Both off by decision: they are keyword lists. harmful_child_safety blocks any standalone "cp" and
+      # "child" near "body" in one sentence, which machine-learning text hits (CP decomposition, child network).
       categories:
         - {category: harmful_child_safety, enabled: false, action: BLOCK}
         - {category: harmful_illegal_weapons, enabled: false, action: BLOCK}

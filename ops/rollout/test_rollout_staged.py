@@ -3,7 +3,7 @@
     STAGING_ROLLOUT_TEST=1 .venv/Scripts/python.exe -m pytest ops/rollout/test_rollout_staged.py -q -p no:randomly
 
 Destructive by design: it stops the project's gateway and edge, restores databases and swaps them. Point it only at the
-isolated rehearsal project (docs/cutover.md, "Rehearsal"), never at gateway-upgrade-stage while other work uses it.
+isolated rehearsal project, never at gateway-upgrade-stage while other work uses it.
 
 The scenario is the real one: the pinned 1.77.7 image on its own old-schema database (ops/rollout/drill.old.yaml) is cut
 over to the verified 1.106.0 image, then rolled back before and after traffic. The project is left serving the old stack.
@@ -31,7 +31,7 @@ BATCH = int(os.environ.get("PROXY_BATCH_WRITE_AT", "60"))  # production batches 
 PORT = int(os.environ.get("ROLLOUT_PORT", "4410"))
 EDGE_PORT = int(os.environ.get("ROLLOUT_EDGE_PORT", "14453"))
 BASE = f"http://127.0.0.1:{PORT}"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 STATE = ROOT / "ops/rollout/state"
 assert re.fullmatch(r"gateway-(upgrade-stage|rollout-drill)[a-z0-9-]*", PROJECT), "isolated staging projects only"
 RAG = ["rag-ai-orchestrator-api-1", "rag-knowledge-search-api-1"]

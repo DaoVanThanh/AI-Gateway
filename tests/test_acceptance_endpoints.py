@@ -64,7 +64,7 @@ STAGE = "gateway-upgrade-stage-litellm-1"
 CLONE = "gateway-upgrade-acceptance-endpoints"
 ANALYZER = "gateway-upgrade-acceptance-analyzer"
 MASK_MARKERS = os.environ.get("ACCEPTANCE_MASK_MARKERS") == "1"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 EMAIL = "test.user@example.com"
 CARD = "4111111111111111"
 SENTINELS = ["privacy-sentinel-private-prompt", "sk-private-credential"]
@@ -954,7 +954,7 @@ def test_standard_stream_cancellation_aborts_the_provider_call(gw, name):
         assert wait_for(lambda: call["outcome"] == "aborted", 4)
 
 
-# ---- `auto` was removed by owner decision: a client that still sends it is refused, and nothing is called in its place --------
+# ---- `auto` was removed: a client that still sends it is refused, and nothing is called in its place --------
 @pytest.mark.parametrize("name", [*PRIMARY, "chat"])
 def test_removed_auto_alias_is_refused_with_a_4xx_before_any_upstream_call(gw, name):
     """The team allowlist (every real client has one) does not name `auto`, so native admission refuses it with 401/403 on

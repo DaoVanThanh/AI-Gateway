@@ -23,7 +23,7 @@ groups:
       # NOTE: there is still deliberately no LiteLLMDown alert. /metrics is an
       # enterprise feature on the pinned version, so the litellm scrape job is
       # commented out in prometheus.yml and up{job="litellm"} does not exist.
-      # Phase 8's spans do not close this gap either: no traffic produces no
+      # The spans do not close this gap either: no traffic produces no
       # spans, so "gateway down" and "nobody called it" look identical from here.
       # Gateway liveness today: the docker healthcheck (restart: unless-stopped),
       # plus a gap in LiteLLM_SpendLogs that the Grafana ledger datasource can
@@ -53,7 +53,7 @@ groups:
             they cannot fire: this alert is the only thing still watching.
 
   # ---------------------------------------------------------------------------
-  # gateway-quality — Phase 8. These read metrics DERIVED FROM SPANS by the
+  # gateway-quality. These read metrics DERIVED FROM SPANS by the
   # collector's spanmetrics connector, not from LiteLLM's /metrics (enterprise).
   #
   # Chain: litellm "otel" callback -> otel-collector:4317 -> spanmetrics

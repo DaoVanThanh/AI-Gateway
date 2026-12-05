@@ -10,7 +10,7 @@ import pytest
 
 pytestmark = pytest.mark.skipif(os.environ.get("STAGING_ROUTING_TEST") != "1", reason="Requires isolated native mock fixture")
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 
 
 def test_native_cancel_after_quota_before_deployment_recovers_slot_and_budget():

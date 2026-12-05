@@ -647,7 +647,7 @@ def test_a_settle_wait_shorter_than_the_gateway_flush_is_refused(tmp_path, env_f
 # ------------------------------------------------------------------ opt-in: the real transport against the native staging gateway
 
 STAGE = "http://127.0.0.1:4400"
-STAGE_MASTER = "sk-staging-local-only-do-not-use-in-production"  # fake, staging only
+STAGE_MASTER = "sk-test-staging-local-only-do-not-use-in-production"  # fake, staging only
 
 
 def stage_sql(statement):

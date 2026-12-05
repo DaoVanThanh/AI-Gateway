@@ -1,7 +1,7 @@
 """Sequential paid-smoke runner: real provider calls under a hard USD cap, accounted BEFORE they are sent.
 
 Requests go to a guarded gateway process that holds the real keys; this tool never calls a provider itself.
-Read ops/paid/README.md (SAFETY PREFLIGHT) before authorising any real spend.
+Run `check`, the safety preflight, before authorising any real spend.
 """
 import argparse
 import contextlib
@@ -580,7 +580,7 @@ def parser():
     sub = top.add_subparsers(dest="cmd", required=True)
     cmds = {name: sub.add_parser(name) for name in ("check", "run", "status", "reconcile", "env-exec")}
     for name in ("check", "run", "env-exec"):
-        cmds[name].add_argument("--env-file", required=True, help="explicit credentials file, e.g. D:/LLM/LLM-Gateway/.env")
+        cmds[name].add_argument("--env-file", required=True, help="explicit credentials file, e.g. ./.env")
         cmds[name].add_argument("--config", default=str(ROOT / "src/config.yaml"))
         cmds[name].add_argument("--steps", default="", help="comma-separated subset of the plan")
         cmds[name].add_argument("--cap-usd", default="5", help="may only lower the hard 5 USD cap")

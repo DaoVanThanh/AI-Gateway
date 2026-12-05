@@ -24,7 +24,7 @@
 # words as PERSON at 0.85, the same confidence it gave a real name, so on
 # 2026-10-24 it was dropped from pii_entities_config and is no longer asked for.
 # Names are not masked at all now. Putting it back means adding a Vietnamese NLP
-# model here first; see docs/upgrade-acceptance.md.
+# model here first.
 
 # This file REPLACES Presidio's whole recognizer registry, it does not extend it.
 # A first version listed only the three custom recognizers: the worker crashed with

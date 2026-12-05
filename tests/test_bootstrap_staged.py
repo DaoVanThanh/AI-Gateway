@@ -17,7 +17,7 @@ import bootstrap_teams as bootstrap
 pytestmark = pytest.mark.skipif(os.environ.get("STAGING_BOOTSTRAP_TEST") != "1",
     reason="Native staging API gate pending: explicitly opt in after the isolated target image boots")
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 
 
 def test_staged_bootstrap_repeat_pagination_and_restricted_key(tmp_path, monkeypatch):

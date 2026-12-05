@@ -28,7 +28,7 @@ from gateway_cache import BGE_REVISION
 pytestmark = pytest.mark.skipif(os.environ.get("STAGING_COLDCACHE_TEST") != "1", reason="Requires isolated stage")
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 OLLAMA = "http://127.0.0.1:41434"
 OLLAMA_CONTAINER = "rag-ollama-1"  # read-only: `docker logs` only
 EVICTION_WAIT = int(os.environ.get("STAGING_COLDCACHE_WAIT_S", "900"))

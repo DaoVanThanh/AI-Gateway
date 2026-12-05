@@ -22,7 +22,7 @@ from litellm.proxy.spend_tracking import budget_reservation as budgets
 async def main():
     async with proxy_server.app.router.lifespan_context(proxy_server.app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
-            admin_headers = {"Authorization": "Bearer sk-staging-local-only-do-not-use-in-production"}
+            admin_headers = {"Authorization": "Bearer sk-test-staging-local-only-do-not-use-in-production"}
             async def admin(path, payload):
                 result = await client.post(path, headers=admin_headers, json=payload)
                 assert result.status_code == 200, (path, result.status_code)

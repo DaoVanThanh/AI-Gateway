@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_clients_choose_claude_or_sonnet_explicitly_and_auto_is_not_an_alias():
-    """`auto` (a Haiku classifier that picked claude or sonnet) was removed by owner decision, before it ever shipped."""
+    """`auto` (a Haiku classifier that picked claude or sonnet) was removed before it ever shipped."""
     config = yaml.safe_load((ROOT / "src/config.yaml").read_text(encoding="utf-8"))
     names = [d["model_name"] for d in config["model_list"]]
     assert "auto" not in names
@@ -95,7 +95,7 @@ def test_sonnet_unsupported_parameters_fail_before_an_upstream_call(params):
 
 
 def test_judge_fable_is_one_fable_call_granted_only_to_the_harness_judge():
-    """Owner 2026-11-25: Fable 5.2 reviews the golden labels. Same rules as judge.default: one upstream call, prices
+    """Fable 5.2 reviews the golden labels. Same rules as judge.default: one upstream call, prices
     in model_info, out of the wildcard, granted only to the harness's own team, and response.model carries the
     provider's name so the harness can record which model reviewed."""
     import sys

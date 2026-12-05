@@ -8,7 +8,7 @@ import pytest
 pytestmark = pytest.mark.skipif(os.environ.get("STAGING_GUARDRAILS_TEST") != "1",
     reason="Opt in only after isolated native fixture startup; official image gate remains separate")
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 
 
 def test_real_key_team_policy_presidio_local_vectors_and_override_admission():
@@ -59,7 +59,7 @@ VIETNAMESE = "Cảm biến độ ẩm KESTREL 3000"
 
 
 def test_vietnamese_text_survives_while_structured_entities_are_still_masked():
-    """PERSON was dropped from `pii_entities_config` on 2026-10-24 by the owner's decision. The analyzer ships the
+    """PERSON was dropped from `pii_entities_config`. The analyzer ships the
     English spaCy model, which cannot tell a Vietnamese noun phrase from a name, so masking rewrote ordinary text.
     Every remaining entity is regex with context words, so the structured half of the control is unaffected."""
     team_id, keys = None, []

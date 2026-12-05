@@ -12,7 +12,7 @@ services:
     environment:
       LITELLM_MODE: PRODUCTION
       LITELLM_LOG: ERROR
-      LITELLM_MASTER_KEY: sk-staging-local-only-do-not-use-in-production
+      LITELLM_MASTER_KEY: sk-test-staging-local-only-do-not-use-in-production
       LITELLM_SALT_KEY: staging-local-only-salt-do-not-use-in-production
       DATABASE_URL: postgresql://staging:staging-local-only@postgres:5432/gateway?schema=${DB_SCHEMA:-public}
     networks: [default, edge]

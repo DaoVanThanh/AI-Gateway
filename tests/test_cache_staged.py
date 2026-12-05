@@ -11,7 +11,7 @@ import pytest
 
 pytestmark = pytest.mark.skipif(os.environ.get("STAGING_CACHE_TEST") != "1", reason="Requires isolated stage")
 BASE = "http://127.0.0.1:4400"
-MASTER = "sk-staging-local-only-do-not-use-in-production"
+MASTER = "sk-test-staging-local-only-do-not-use-in-production"
 
 
 def restart_stage(*services):

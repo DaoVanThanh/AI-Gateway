@@ -9,7 +9,7 @@ pre-traffic and post-traffic paths are chosen by recorded facts, not by memory:
 a blind database restore after traffic reopened is not reachable from here.
 
 The default target is the isolated staging stack. Production needs both
---target prod and --allow-production. Runbook: docs/cutover.md
+--target prod and --allow-production.
 """
 import argparse
 import atexit

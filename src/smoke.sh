@@ -11,8 +11,7 @@ AUTH="Authorization: Bearer ${KEY}"
 ALIASES=(claude sonnet gemini chat.fast chat.critic chat.strong judge.default embed.default embedding-nvidia)
 PASS=0; FAIL=0
 
-# One header file for the whole run, removed on any exit. req() previously called
-# mktemp per request and never cleaned up, leaking a temp file per assertion.
+# One header file for the whole run, removed on any exit.
 HDRS="$(mktemp)"
 trap 'rm -f "$HDRS"' EXIT
 
@@ -41,12 +40,9 @@ for a in "${ALIASES[@]}"; do
 done
 
 say "deployment identity: the headers a client reconciles against"
-# This sent two real generation calls per alias, non-stream and stream. With no free chat alias left that is
-# four billed calls on claude and sonnet alone, and paid calls belong in ops/paid/runner.py, which reserves
-# against a ledger before it sends. The same headers come back on the local embedding path at no cost, so the
-# assertion survives and the spending does not. Streaming and usage on a billed alias are runner.py's to prove.
-# embedding-nvidia, not embed.default: the master key belongs to no team, and team policy refuses it on the local
-# embedding path. A smoke run holds the master key, so it must test what that key can actually reach.
+# No generation call: every chat alias bills, and paid calls belong in ops/paid/runner.py. The identity headers
+# come back on the embedding path at no cost. embedding-nvidia, not embed.default: the master key belongs to
+# no team, and team policy refuses it on the local embedding path.
 curl -sS -D "$HDRS" -o /dev/null -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"model":"embedding-nvidia","input":["identity probe"]}' "$BASE/v1/embeddings" >/dev/null
 for h in x-litellm-model-id x-litellm-model-group x-litellm-model-name; do
@@ -55,9 +51,7 @@ done
 
 
 say "tool calling: capability declared, not exercised"
-# This sent a real tool-calling request through the free `supervisor` alias until 2026-10-24. Every chat alias
-# left bills, and paid calls belong in ops/paid/runner.py, which reserves against a ledger before it sends. So
-# this suite proves the gateway is sound and runner.py proves a billed call works; neither does the other's job.
+# Tool calling is declared, not exercised: every chat alias bills, so a real call is runner.py's to prove.
 if command -v jq >/dev/null 2>&1; then
   CAP="$(curl -fsS -H "$AUTH" "$BASE/model/info" | jq -r '[.data[] | select(.model_name=="chat.strong") | .model_info.supports_function_calling] | first')"
   [ "$CAP" = "false" ] && bad "chat.strong reports supports_function_calling=false" || ok "chat.strong advertises tool calling ($CAP)"
@@ -85,21 +79,18 @@ esac
 # embedding models are NOT interchangeable: a corpus indexed with one cannot be
 # queried with another, and nothing errors when you mix them. These numbers are
 # what an app must record alongside each vector collection.
-# Expected 2026-08-01: embedding == embedding-google == 1536, nvidia == 2048.
 emb_dims() { # emb_dims <alias> -> echoes dimension count, non-zero on failure
   local body n
   body="$(curl -sS -H "$AUTH" -H 'Content-Type: application/json' \
           -d "{\"model\":\"$1\",\"input\":\"smoke probe\"}" "$BASE/v1/embeddings")"
   echo "$body" | grep -q '"embedding"' || return 1
-  # Floats between [ and ]: separators + 1. An earlier version dropped the last
-  # element and reported 2047 for 2048.
+  # Floats between [ and ]: separators + 1.
   n="$(echo "$body" | sed 's/.*"embedding": *\[//; s/\].*//' | tr -cd ',' | wc -c)"
   echo $((n + 1))
 }
 
-# Providers this deployment does not use are reported, not failed. The gateway is sound whether or not a Google
-# key exists; what would be a fault is Anthropic or the local embedder breaking. Each alias is still attempted, so
-# the day a key is added these turn into OK with no edit here.
+# Providers this deployment does not use are reported, not failed. Each alias is still attempted, so adding
+# a key turns these into OK with no edit here.
 OPTIONAL_ALIASES=" embedding embedding-google gemini "
 optional() { case "$OPTIONAL_ALIASES" in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
 
@@ -114,11 +105,7 @@ for e in embedding-nvidia; do
   fi
 done
 
-# `embedding` is a model_group_alias pointer. If it ever stops matching its target, apps silently start writing
-# vectors of a different width into the same collection and retrieval degrades without a single error. Both sides
-# are Google-backed, so with no key there is nothing to compare and nothing to warn about.
-# The `embedding` pointer was a model_group_alias onto embedding-google. Both are commented out in
-# config.yaml while there is no Google key, so there is no pointer left to check.
+# The `embedding` pointer (model_group_alias) is off in config.yaml, so there is nothing to compare.
 
 # Wildcard passthrough: reach a model that is not declared as its own group.
 WC="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' \
@@ -135,10 +122,7 @@ case "$WC" in
 esac
 
 say "topology: every alias resolves, and none of them falls back"
-# This used to demand >1 deployment per group and a working fallback chain. Both went on 2026-10-24: the four
-# business groups that had spare deployments were removed, and the probe that proved fallback answered 500
-# because its target was a model this NVIDIA account cannot invoke. So the honest assertion is the one below.
-# If a chain ever comes back, tests/test_routing.py fails first, and this stops matching too.
+# Every alias is one deployment with no fallback chain; tests/test_routing.py asserts the same.
 MI_LB="$(curl -fsS -H "$AUTH" "$BASE/model/info")" || die "/model/info"
 for a in "${ALIASES[@]}"; do
   N="$(printf '%s' "$MI_LB" | tr '{' '\n' | grep -c "\"model_name\": *\"$a\"" || true)"
@@ -200,9 +184,8 @@ else
 fi
 
 say "cache: a repeat embedding should be served from cache"
-# The old pair timed a chat alias twice and asserted the second was faster. Every chat alias bills now, and the
-# chat.* group is in NEVER_CACHE by contract, so the only cacheable path left that costs nothing is the local
-# embedding model. Timing is a weak signal, so this reads the gateway's own cache header instead.
+# Chat aliases are never cached by contract, so the cacheable path that costs nothing is the local embedding
+# model. Timing is a weak signal, so this reads the gateway's own cache header.
 EMB='{"model":"embed.default","input":["smoke cache probe"],"dimensions":1024}'
 curl -sS -D "$HDRS" -o /dev/null -H "$AUTH" -H 'Content-Type: application/json' -d "$EMB" "$BASE/v1/embeddings" >/dev/null
 curl -sS -D "$HDRS" -o /dev/null -H "$AUTH" -H 'Content-Type: application/json' -d "$EMB" "$BASE/v1/embeddings" >/dev/null
@@ -214,8 +197,7 @@ case "${CH:-none}" in
 esac
 
 say "guardrails: PII must actually be masked, not merely accepted"
-# The old version only checked that the call did not error, which passed happily
-# while the guardrail was commented out. These assert on observable behaviour.
+# These assert on observable behaviour, not on the call merely succeeding.
 PRESIDIO="${PRESIDIO_ANALYZER_URL:-http://localhost:5002}"
 
 # 1. Analyzer reachable at all.
@@ -243,24 +225,17 @@ else
   bad "presidio-analyzer unreachable at $PRESIDIO — guardrails cannot work"
 fi
 
-# 4. End to end through the gateway. Removed 2026-10-24: it called the `worker` alias, which no longer exists,
-#    and passed a `guardrails` field, which the boundary refuses outright as a client-supplied control. Steps
-#    2 and 3 above assert the masking itself against the analyzer, which is where the proof actually lives.
 
-# 5. BLOCK entities must be rejected, not cleaned up. 4111... is the standard
-#    Visa test number, not a real card.
-#    embedding-nvidia, priced at 0: when the guardrail is broken the card reaches a free model and this step fails
-#    without a bill. On chat.fast it was a billed call on 2026-11-11, with the guardrail switched off.
+# 4. BLOCK entities must be rejected, not cleaned up. 4111... is the standard Visa test number, not a real card.
+#    Sent to embedding-nvidia, priced at 0, so a broken guardrail fails this step without a bill.
 GC='{"model":"embedding-nvidia","input":["Charge card 4111111111111111 please."]}'
 GCS="$(curl -sS -o /dev/null -w '%{http_code}' -H "$AUTH" -H 'Content-Type: application/json' -d "$GC" "$BASE/v1/embeddings")"
 [ "$GCS" = 400 ] \
   && ok "CREDIT_CARD blocked" \
   || bad "credit card was NOT blocked (HTTP $GCS) — pii_entities_config CREDIT_CARD: BLOCK is not taking effect"
 
-say "observability: the telemetry chain must actually carry data (Phase 8)"
-# The whole section is guarded. These services are declared in docker-compose.yml but have never been started on
-# this host, and six separate failures for one absent stack buries the findings that matter. If the collector is
-# not there, say so once and move on; if it is, every assertion below runs as before.
+say "observability: the telemetry chain must actually carry data"
+# The whole section is guarded: with no collector reachable it says so once instead of failing every check.
 if ! curl -fsS "${OTEL_METRICS_URL:-http://localhost:8889}/metrics" >/dev/null 2>&1; then
   printf '   INFO: no telemetry stack reachable; prometheus, grafana, alertmanager, loki, tempo and the exporters are declared but not running. Start them before relying on any alert.\n'
 else
@@ -290,12 +265,9 @@ else
       || bad "traces_span_metrics_duration_milliseconds_bucket NOT found — the SlowResponses alert is blind"
   fi
 
-  # 2. THE SCRUBBER. This asserts against TEMPO, not against the metrics endpoint.
-  #    An earlier version of this check read /metrics, found nothing and reported
-  #    "clean" while every prompt was sitting in Tempo: LiteLLM's raw_gen_ai_request
-  #    span carries the payload as llm.<provider>.messages / .choices, and metric
-  #    labels never carried it in the first place. Check the store, not the summary.
-  #    "classify: hello" is the cache probe sent earlier in this run.
+  # 2. The scrubber. Asserted against Tempo, the store, not against the metrics endpoint: LiteLLM's
+  #    raw_gen_ai_request span carries the payload as llm.<provider>.messages / .choices, and metric labels
+  #    never carried it. "classify: hello" is the cache probe sent earlier in this run.
   TRACE_SEARCH="$(curl -fsS "$TEMPO/api/search?limit=20" 2>/dev/null || true)"
   if [ -z "$TRACE_SEARCH" ]; then
     bad "tempo search returned nothing — cannot verify the prompt scrubber, and an unverified scrubber is not a scrubber"
@@ -370,12 +342,10 @@ else
 
 fi
 
-say "edge: TLS reverse proxy (Phase 9)"
-# The edge serves exactly one name, taken from CADDY_SITE in docker-compose.yml, and `tls internal` issues the
-# certificate for that name. Calling it as localhost sends the wrong SNI, matches no site, and leaves Caddy with no
-# certificate to offer, so the handshake fails. Until 2026-10-24 this check did exactly that and reported a broken
-# edge while the edge was fine. --resolve keeps it working on a host where the name has no DNS record, which is
-# every host here until someone adds one. -k is deliberate: the certificate comes from Caddy's own local CA.
+say "edge: TLS reverse proxy"
+# The edge serves exactly one name, taken from CADDY_SITE, and `tls internal` issues the certificate for it.
+# Calling it as localhost sends the wrong SNI and the handshake fails. --resolve keeps this working where
+# the name has no DNS record. -k is deliberate: the certificate comes from Caddy's own local CA.
 EDGE_SITE="${CADDY_SITE:-https://llm-gateway.home.arpa:8443}"
 EDGE_HOST="${EDGE_SITE#*://}"
 EDGE_HOST="${EDGE_HOST%%/*}"

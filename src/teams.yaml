@@ -3,11 +3,7 @@
 #   uv run --with pyyaml python src/bootstrap_teams.py --dry-run   # show the plan
 #   uv run --with pyyaml python src/bootstrap_teams.py             # apply
 #
-# Why this file exists: teams and keys used to be created by pasting curl from
-# README, so the only record of who has what was the database. The `models`
-# allowlist in particular is easy to get wrong -- miss a fallback target and the
-# fallback is rejected by auth, which looks like the provider failing. The script
-# derives `models` from the gateway's own /v1/models, so it cannot drift.
+# The `models` allowlist of each team is derived from the gateway's own /v1/models, so it cannot drift.
 #
 # budget_duration / duration are relative windows ("30d", "90d", "24h"), never
 # absolute dates -- LiteLLM resets the counter each window.
@@ -49,10 +45,8 @@ teams:
         budget_duration: 30d
         duration: 90d
 
-  # RAG embeddings (2026-10-31, owner: "Nâng rpm 1200"). Local Ollama bge-m3, cost 0. The RAG indexer sends one
-  # chunk per request (EMBED_BATCH_SIZE=1) so user queries are not queued behind indexing batches; default-team's
-  # rpm 60 capped indexing at ~1 chunk/s and returned 429 on bursts. A separate team keeps default-team's chat
-  # limits unchanged. The pre-existing key moves here without rotating it or resetting spend or expiry.
+  # Embeddings: a local model at zero cost. A team of its own keeps a high rpm for indexing without loosening
+  # default-team's chat limits.
   - team_alias: rag-embedding
     aliases: [embed.default]
     guardrail_policy: standard
@@ -64,27 +58,23 @@ teams:
         aliases: [embed.default]
         reconcile_existing: true
 
-  # The RAG academic assistant (milestone 2.6). Only chat.*; the worker key's budget is a backstop behind the
-  # provider account cap, not the limit anyone plans to reach. The spend key reads its own rows and nothing else,
-  # so RAG can reconcile a charge without holding a key that can spend.
+  # A document-assistant client. Only chat.*; the worker key's budget is a backstop behind the provider account
+  # cap. The spend key reads its own rows and nothing else, so the client can reconcile a charge without
+  # holding a key that can spend.
   - team_alias: rag-academic-assistant
     aliases: [chat.fast, chat.critic, chat.strong]
     guardrail_policy: standard
     cache_mode: exact
-    # Sized on the RAG side's measured 2026-10-23 pass, not on a guess: 307 settled calls,
-    # total tokens p50 1133 / p95 2309 / max 2705, $0.617 for 82 runs ($0.0075 a run).
-    # The rate limits buy burst tolerance -- rpm 60 is far above what the budget sustains --
-    # and tpm is sized on max rather than p95, since p95 429s on a burst of large calls.
-    # The budget is the real throughput control: $200 per 30d is ~890 runs a day, about 29
-    # users at the 30-questions-a-day allowance. Owner's decision of 2026-10-24.
+    # Rate limits buy burst tolerance; tpm is sized on the largest observed call, because sizing on p95 answers
+    # 429 on a burst of large calls. The budget is the real throughput control.
     max_budget: 200
     budget_duration: 30d
     rpm_limit: 90
     tpm_limit: 250000
     keys:
       - key_alias: ai-orchestrator-worker
-        # Every RAG user shares this one key, so its own caps bound the whole system.
-        # Kept below the team's so a second key can be added without raising the team.
+        # Every user of the client shares this key, so its caps bound the whole system. Kept below the team's
+        # so a second key can be added without raising the team.
         rpm_limit: 60
         tpm_limit: 175000
         max_budget: 200
@@ -95,9 +85,7 @@ teams:
         allowed_routes: ["/spend/logs"]
         duration: 90d
 
-  # The RAG harness's labelling judge (W5, owner 2026-11-04). No gateway key served the harness before: its
-  # `harness run` key is a RAG user key at the edge, not a gateway key. A team of its own keeps a paid model off
-  # every other budget. $20 a day is the owner's choice of 2026-11-04 ("nâng trần lên 20$ 1 ngày"). Raised to $100 a day on 2026-11-25 for Fable 5.2 (judge.fable) reviews (owner: "trần fable lên 100 đi").
+  # Evaluation judges. A team of its own keeps a paid model off every other budget.
   - team_alias: rag-harness-judge
     aliases: [judge.default, judge.fable]
     guardrail_policy: standard
@@ -105,10 +93,8 @@ teams:
     max_budget: 100
     budget_duration: 1d
     rpm_limit: 120
-    # LiteLLM 1.106 reserves input + max_tokens per request before the call (parallel_request_limiter_v3) and refunds
-    # down to real usage only when it finishes. The harness sends max_tokens 16384, so 200000 admitted about twelve
-    # in-flight judge calls and then answered 429 with nothing sent; real use is ~400 tokens a call.
-    # 2026-11-25: raised to 120 rpm / 4M tpm after the Fable 5.2 rescore of the A4 baseline hit 429 (owner: run it all through).
+    # LiteLLM reserves input + max_tokens per request before the call and refunds down to real usage when it
+    # finishes, so tpm must cover max_tokens times the in-flight calls, not real usage.
     tpm_limit: 4000000
     keys:
       - key_alias: rag-harness-judge
@@ -117,31 +103,11 @@ teams:
         budget_duration: 1d
         duration: 90d
 
-  # Template for the next team. `aliases` narrower than "*" is the point of
-  # having separate teams at all.
-  # - team_alias: team-abc
-  #   aliases: [router, summarizer]
-  #   max_budget: 10
-  #   budget_duration: 30d
-  #   rpm_limit: 20
-  #   tpm_limit: 100000
-  #   keys:
-  #     - key_alias: team-abc-prod
-  #       rpm_limit: 10
-  #       max_budget: 5
-  #       budget_duration: 30d
-  #       duration: 90d
-
-# Model groups no team may call, whatever `aliases` says. fallback-probe's
-# primary points at the discard port on purpose; only the master key needs it.
-# Absolutely refused, even to a team that names one. Empty since 2026-10-24: the probe aliases that lived here were
-# removed with the fallback they demonstrated. Keep the key -- the next unservable alias belongs here, not in
-# wildcard_excludes, which only hides a name from "*".
+# Model groups no team may call, even one that names them. wildcard_excludes below only hides a name from "*".
 never_grant: []
 
-# Excluded from `aliases: ["*"]`, but granted to a team that names them. RAG's chat aliases bill to the academic
-# assistant's budget, so no other team should inherit them by wildcard -- and never_grant is the wrong tool for
-# that, because it would also refuse the team that asks for them by name.
+# Excluded from `aliases: ["*"]`, but granted to a team that names them. never_grant would also refuse the
+# team that asks by name.
 wildcard_excludes:
   - chat.fast
   - chat.critic

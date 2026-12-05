@@ -259,7 +259,8 @@ def test_reconciliation_never_widens_existing_restrictions():
                                                   ("", "legacy-test", "legacy-test"), ("", "", "")])
 def test_compose_credential_mapping_prefers_nonempty_canonical_name(canonical, legacy, want):
     env = {**os.environ, "ANTHROPIC_API_KEY": canonical, "CLAUDE_API_KEY": legacy,
-           "GOOGLE_API_KEY": "google-test", "GF_ADMIN_PASSWORD": "staging-test-only", "DB_DATABASE": "gateway_fixture"}
+           "GOOGLE_API_KEY": "google-test", "GF_ADMIN_PASSWORD": "staging-test-only", "DB_DATABASE": "gateway_fixture",
+           "EMBED_UPSTREAM": "http://embed.invalid:11434"}
     result = subprocess.run(["docker", "compose", "--env-file", str(ROOT / "ops/staging/staging.env"),
         "-f", str(ROOT / "docker-compose.yml"), "config", "--format", "json"],
         env=env, capture_output=True, text=True)

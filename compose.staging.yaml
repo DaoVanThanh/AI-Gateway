@@ -18,7 +18,7 @@ services:
       LEGACY_MULTI_INSTANCE_RATE_LIMITING: "false"
       LITELLM_MODE: PRODUCTION
       LITELLM_LOG: ERROR
-      LITELLM_MASTER_KEY: sk-staging-local-only-do-not-use-in-production
+      LITELLM_MASTER_KEY: sk-test-staging-local-only-do-not-use-in-production
       LITELLM_SALT_KEY: staging-local-only-salt-do-not-use-in-production
       # ${DB_SCHEMA} so a rehearsal can run on production's layout (tables in `litellm`); the stage keeps `public`.
       DATABASE_URL: postgresql://staging:staging-local-only@postgres:5432/gateway?schema=${DB_SCHEMA:-public}
